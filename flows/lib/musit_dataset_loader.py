@@ -1808,12 +1808,26 @@ def _apply_entomology_object_fields(co: Any, collection: Any, obj_row: dict[str,
 
 
 def _attach_entomology_preparation(co: Any, collection: Any, obj_row: dict[str, Any]) -> None:
-    """Preparation row for MUSIT prep type and barcode. Requires a saved CollectionObject."""
+    """Preparation row for MUSIT prep type and barcode. Requires a saved CollectionObject.
+
+    ``preparation.BarCode`` is unique per collection. MUSIT reuses barcodes
+    (including the placeholder ``0`` on thousands of objects), so a repeated
+    value is kept on ``text1`` and ``BarCode`` is left empty.
+    """
     from specifyweb.specify.models import Preparation, Preptype
 
     prep_name = _trunc(_oracle_text(obj_row.get("preparation_name")), 64)
     barcode = _trunc(_oracle_text(obj_row.get("barcode")), 256)
-    if not prep_name and not barcode:
+    if barcode in (None, "0"):
+        barcode = None
+    shared_barcode = None
+    if barcode and Preparation.objects.filter(
+        collectionmemberid=int(collection.id),
+        barcode=barcode,
+    ).exists():
+        shared_barcode = barcode
+        barcode = None
+    if not prep_name and not barcode and not shared_barcode:
         return
     prep_type, _created = Preptype.objects.get_or_create(
         collection=collection,
@@ -1825,6 +1839,7 @@ def _attach_entomology_preparation(co: Any, collection: Any, obj_row: dict[str, 
         preptype=prep_type,
         collectionmemberid=int(collection.id),
         barcode=barcode,
+        text1=shared_barcode,
         countamt=co.countamt,
     )
 
