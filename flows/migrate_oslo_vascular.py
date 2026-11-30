@@ -475,7 +475,7 @@ def migrate_oslo_vascular_flow(
     dry_run: bool = True,
     purge_before_run: bool = False,
     limit: int | None = None,
-    skip_media: bool = False,
+    skip_media: bool = True,
     only_catalog: str | None = None,
     only_object_id: int | None = None,
 ) -> dict[str, Any]:
@@ -486,8 +486,8 @@ def migrate_oslo_vascular_flow(
         dry_run:    When True, logs actions but writes nothing.
         limit:      Stop after N objects; None = full migration.
                     Use limit=100 for a fast test run with time estimate.
-        skip_media: When True, skip Unimus TIFF download / asset-server upload.
-                    Use for a fast CO/CE/Det pass; backfill media later.
+        skip_media: When True, skip attachment download. Media is backfilled by
+                    ``backfill_musit_attachments_flow``.
         only_catalog: Migrate one specimen by catalog number (e.g. ``O-V-398038``).
         only_object_id: Migrate one specimen by Oracle ``OBJECT_ID``.
     """

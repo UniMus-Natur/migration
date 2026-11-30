@@ -25,6 +25,7 @@ from flows.lib.asset_server_upload import (  # noqa: E402
     _is_retryable_download_status,
     _is_retryable_upload_status,
     build_unimus_original_url,
+    build_unimus_pdf_url,
     download_unimus_original,
     reset_asset_server_cache,
     upload_original_to_asset_server,
@@ -107,6 +108,26 @@ class AssetServerUploadTests(unittest.TestCase):
         self.assertIn("filename=O-V-2011266-01.tif", url)
         self.assertIn("type=orig", url)
         self.assertNotIn("id=", url)
+
+    def test_build_pdf_url_uses_private_base_and_full_name(self) -> None:
+        with patch.dict(
+            "os.environ",
+            {"UNIMUS_IMAGE_API_BASE": "https://api.unimus.no/img-testdev"},
+            clear=False,
+        ):
+            url = build_unimus_pdf_url(filename="2014235-b Coniogramme fraxinea.pdf")
+        self.assertTrue(url.startswith("https://api.unimus.no/img-testdev/web_hent_pdf.php?"))
+        self.assertIn("filename=2014235-b%20Coniogramme%20fraxinea.pdf", url)
+
+    def test_download_rejects_size_mismatch(self) -> None:
+        with patch("flows.lib.asset_server_upload.requests.get") as mock_get:
+            ok = _mock_response(status_code=200, text="")
+            ok.content = b"\xff\xd8\xff" + b"x" * 20
+            ok.headers = {"Content-Type": "image/jpeg"}
+            mock_get.return_value = ok
+            with self.assertRaises(AssetServerError) as ctx:
+                download_unimus_original(1, expected_size=1000, max_attempts=1)
+        self.assertIn("Size mismatch", str(ctx.exception))
 
     def test_build_url_ignores_derivative_jpg_filename(self) -> None:
         with patch.dict(

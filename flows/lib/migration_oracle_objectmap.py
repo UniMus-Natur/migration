@@ -186,3 +186,73 @@ def filter_already_migrated_object_ids(
                     dry_run=False,
                 )
     return found
+
+
+def page_objectmap_rows(
+    *,
+    source_owner: str,
+    specify_collection_id: int,
+    after_object_id: int,
+    limit: int,
+) -> list[tuple[int, int]]:
+    """Return ``(object_id, specify_co_id)`` rows with ``object_id`` greater than ``after_object_id``."""
+    sql = f"""
+    SELECT source_id, specify_co_id
+      FROM {TABLE_NAME}
+     WHERE source_owner = %s
+       AND source_kind = %s
+       AND specify_collection_id = %s
+       AND (source_id + 0) > %s
+     ORDER BY (source_id + 0)
+     LIMIT %s
+    """
+    with connection.cursor() as cur:
+        cur.execute(
+            sql,
+            [
+                source_owner.upper()[:64],
+                _SOURCE_KIND_CO,
+                int(specify_collection_id),
+                int(after_object_id),
+                int(limit),
+            ],
+        )
+        return [(int(source_id), int(co_id)) for source_id, co_id in cur.fetchall()]
+
+
+def objectmap_rows_for_ids(
+    *,
+    source_owner: str,
+    specify_collection_id: int,
+    object_ids: list[int],
+) -> list[tuple[int, int]]:
+    """Return ``(object_id, specify_co_id)`` for the given Oracle ids, in input order."""
+    if not object_ids:
+        return []
+    found: dict[int, int] = {}
+    chunk = 500
+    id_list = [int(oid) for oid in object_ids]
+    with connection.cursor() as cur:
+        for i in range(0, len(id_list), chunk):
+            part = id_list[i : i + chunk]
+            placeholders = ", ".join(["%s"] * len(part))
+            sql = f"""
+            SELECT source_id, specify_co_id
+              FROM {TABLE_NAME}
+             WHERE source_owner = %s
+               AND source_kind = %s
+               AND specify_collection_id = %s
+               AND source_id IN ({placeholders})
+            """
+            cur.execute(
+                sql,
+                [
+                    source_owner.upper()[:64],
+                    _SOURCE_KIND_CO,
+                    int(specify_collection_id),
+                    *[str(oid)[:64] for oid in part],
+                ],
+            )
+            for source_id, co_id in cur.fetchall():
+                found[int(source_id)] = int(co_id)
+    return [(oid, found[oid]) for oid in id_list if oid in found]

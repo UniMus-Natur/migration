@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 UNIMUS_PUBLIC_ORIGINAL_URL = (
     "https://www.unimus.no/felles/bilder/web_hent_bilde.php?id={media_group_id}&type=orig"
 )
+UNIMUS_PUBLIC_PDF_URL = (
+    "https://www.unimus.no/felles/bilder/web_hent_pdf.php?filename={filename}"
+)
 
 # Back-compat alias for older imports/tests.
 UNIMUS_ORIGINAL_URL = UNIMUS_PUBLIC_ORIGINAL_URL
@@ -203,6 +206,22 @@ def _looks_like_master_filename(filename: str) -> bool:
     return lower.endswith((".tif", ".tiff", ".jpg", ".jpeg", ".png", ".pdf"))
 
 
+def build_unimus_pdf_url(*, filename: str) -> str:
+    """URL for one PDF. ``filename`` is the full ``FILMNR_NEGATIVNR``.
+
+    The leading catalog number is not unique: ``2014235`` returns only the ``-a``
+    file and drops ``2014235-b``. A missing name is HTTP 500 with an empty body.
+    """
+    fname = (filename or "").strip()
+    if not fname:
+        raise AssetServerError("PDF download needs the full FILMNR_NEGATIVNR")
+    quoted = quote(fname, safe="")
+    base = unimus_image_api_base()
+    if base:
+        return f"{base}/web_hent_pdf.php?filename={quoted}"
+    return UNIMUS_PUBLIC_PDF_URL.format(filename=quoted)
+
+
 def build_unimus_filename_url(*, filename: str) -> str | None:
     """Private-API URL by filename (any name; caller must pass a master name for TIFF)."""
     base = unimus_image_api_base()
@@ -213,66 +232,99 @@ def build_unimus_filename_url(*, filename: str) -> str | None:
 
 
 
-def download_unimus_original(
-    media_group_id: int,
-    *,
-    filename: str | None = None,
-    timeout_s: int = DOWNLOAD_TIMEOUT_S,
-    max_attempts: int = DOWNLOAD_MAX_ATTEMPTS,
-    retry_backoff_s: tuple[int, ...] = DOWNLOAD_RETRY_BACKOFF_S,
-) -> tuple[bytes, str | None]:
-    """Download the original file bytes for a MUSIT media group."""
-    url = build_unimus_original_url(media_group_id=media_group_id, filename=filename)
-    via = "private-api" if unimus_image_api_base() else "public"
-    source = f"unimus id={media_group_id} type=orig via={via}"
-    if filename:
-        source = f"{source} filename={filename}"
-    errors: list[str] = []
+def _positive_size(expected_size: int | None) -> int | None:
+    if expected_size is None:
+        return None
+    try:
+        size = int(expected_size)
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
 
+
+def _accept_downloaded_bytes(
+    file_bytes: bytes,
+    *,
+    source: str,
+    expected_size: int | None,
+    require_pdf: bool,
+) -> str:
+    """Validate a download. Reject the 19,682-byte stand-in and size mismatches.
+
+    ``FIL_STORRELSE`` matches the real body exactly for originals we checked.
+    The image endpoint answers a bad filename with a small JPEG and HTTP 200.
+    """
+    from flows.lib.musit_media_select import UNIMUS_STANDIN_JPEG_BYTES
+
+    kind = validate_media_bytes(file_bytes, source=source)
+    expected = _positive_size(expected_size)
+    if expected is not None and len(file_bytes) != expected:
+        raise AssetServerError(
+            f"Size mismatch from {source}: got {len(file_bytes)} bytes, "
+            f"Oracle FIL_STORRELSE={expected}"
+        )
+    if (
+        kind == "jpeg"
+        and len(file_bytes) == UNIMUS_STANDIN_JPEG_BYTES
+        and expected != UNIMUS_STANDIN_JPEG_BYTES
+    ):
+        raise AssetServerError(
+            f"Unimus returned the missing-file stand-in JPEG from {source}"
+        )
+    if require_pdf and kind != "pdf":
+        raise AssetServerError(f"Expected a PDF from {source}, got {kind}")
+    return kind
+
+
+def _download_unimus_url(
+    url: str,
+    *,
+    source: str,
+    failure_label: str,
+    timeout_s: int,
+    max_attempts: int,
+    retry_backoff_s: tuple[int, ...],
+    expected_size: int | None,
+    require_pdf: bool,
+) -> tuple[bytes, str | None, str]:
+    """GET ``url`` with retries. Returns bytes, content-type, and media kind."""
+    errors: list[str] = []
     for attempt in range(1, max_attempts + 1):
         try:
             response = requests.get(url, timeout=timeout_s)
-            if response.status_code != 200:
+            if response.status_code != 200 or not response.content:
+                detail = (
+                    f"HTTP {response.status_code}"
+                    if response.status_code != 200
+                    else "empty response"
+                )
                 msg = (
                     f"Unimus download failed (attempt {attempt}/{max_attempts}) "
-                    f"for media_group_id={media_group_id}: HTTP {response.status_code}"
+                    f"for {failure_label}: {detail}"
                 )
                 errors.append(msg)
-                if (
-                    attempt < max_attempts
-                    and _is_retryable_download_status(response.status_code)
-                ):
+                retry = response.status_code != 200 and _is_retryable_download_status(
+                    response.status_code
+                )
+                if attempt < max_attempts and (retry or not response.content):
                     delay = retry_backoff_s[min(attempt - 1, len(retry_backoff_s) - 1)]
                     logger.warning("%s; retrying in %ss", msg, delay)
                     time.sleep(delay)
                     continue
                 raise AssetServerError(
-                    f"Unimus download failed for media_group_id={media_group_id}: "
-                    + "; ".join(errors)
+                    f"Unimus download failed for {failure_label}: " + "; ".join(errors)
                 )
-
-            if not response.content:
-                msg = (
-                    f"Unimus download failed (attempt {attempt}/{max_attempts}) "
-                    f"for media_group_id={media_group_id}: empty response"
-                )
-                errors.append(msg)
-                if attempt < max_attempts:
-                    delay = retry_backoff_s[min(attempt - 1, len(retry_backoff_s) - 1)]
-                    logger.warning("%s; retrying in %ss", msg, delay)
-                    time.sleep(delay)
-                    continue
-                raise AssetServerError(
-                    f"Unimus download failed for media_group_id={media_group_id}: "
-                    + "; ".join(errors)
-                )
-
-            validate_media_bytes(response.content, source=source)
-            return response.content, response.headers.get("Content-Type")
+            kind = _accept_downloaded_bytes(
+                response.content,
+                source=source,
+                expected_size=expected_size,
+                require_pdf=require_pdf,
+            )
+            return response.content, response.headers.get("Content-Type"), kind
         except requests.RequestException as exc:
             msg = (
                 f"Unimus download failed (attempt {attempt}/{max_attempts}) "
-                f"for media_group_id={media_group_id}: {exc}"
+                f"for {failure_label}: {exc}"
             )
             errors.append(msg)
             if attempt < max_attempts:
@@ -281,14 +333,72 @@ def download_unimus_original(
                 time.sleep(delay)
                 continue
             raise AssetServerError(
-                f"Unimus download failed for media_group_id={media_group_id}: "
-                + "; ".join(errors)
+                f"Unimus download failed for {failure_label}: " + "; ".join(errors)
             ) from exc
-
     raise AssetServerError(
-        f"Unimus download failed for media_group_id={media_group_id}: "
-        + "; ".join(errors)
+        f"Unimus download failed for {failure_label}: " + "; ".join(errors)
     )
+
+
+def download_unimus_original(
+    media_group_id: int,
+    *,
+    filename: str | None = None,
+    expected_size: int | None = None,
+    timeout_s: int = DOWNLOAD_TIMEOUT_S,
+    max_attempts: int = DOWNLOAD_MAX_ATTEMPTS,
+    retry_backoff_s: tuple[int, ...] = DOWNLOAD_RETRY_BACKOFF_S,
+) -> tuple[bytes, str | None]:
+    """Download the original image bytes for a MUSIT media group.
+
+    Pass ``filename`` only for a real source name. A made-up name returns the
+    19,682-byte stand-in JPEG. ``id=<group>&type=orig`` returns the uploaded
+    original, including Bergen JPEGs whose file row has no name.
+    """
+    url = build_unimus_original_url(media_group_id=media_group_id, filename=filename)
+    via = "private-api" if unimus_image_api_base() else "public"
+    source = f"unimus id={media_group_id} type=orig via={via}"
+    if filename:
+        source = f"{source} filename={filename}"
+    file_bytes, content_type, _kind = _download_unimus_url(
+        url,
+        source=source,
+        failure_label=f"media_group_id={media_group_id}",
+        timeout_s=timeout_s,
+        max_attempts=max_attempts,
+        retry_backoff_s=retry_backoff_s,
+        expected_size=expected_size,
+        require_pdf=False,
+    )
+    return file_bytes, content_type
+
+
+def download_unimus_pdf(
+    *,
+    filename: str,
+    media_group_id: int | None = None,
+    expected_size: int | None = None,
+    timeout_s: int = DOWNLOAD_TIMEOUT_S,
+    max_attempts: int = DOWNLOAD_MAX_ATTEMPTS,
+    retry_backoff_s: tuple[int, ...] = DOWNLOAD_RETRY_BACKOFF_S,
+) -> tuple[bytes, str | None]:
+    """Download one PDF via ``web_hent_pdf.php?filename=``."""
+    url = build_unimus_pdf_url(filename=filename)
+    via = "private-api" if unimus_image_api_base() else "public"
+    label = f"pdf filename={filename}"
+    if media_group_id is not None:
+        label = f"{label} media_group_id={int(media_group_id)}"
+    file_bytes, content_type, _kind = _download_unimus_url(
+        url,
+        source=f"unimus {label} via={via}",
+        failure_label=label,
+        timeout_s=timeout_s,
+        max_attempts=max_attempts,
+        retry_backoff_s=retry_backoff_s,
+        expected_size=expected_size,
+        require_pdf=True,
+    )
+    return file_bytes, content_type
 
 
 def _resolve_upload_mime(
@@ -435,23 +545,25 @@ def upload_original_to_asset_server(
     )
 
 
-def migrate_unimus_original_to_asset_server(
+def _upload_downloaded_original(
     *,
-    media_group_id: int,
+    file_bytes: bytes,
+    content_type: str | None,
     orig_filename: str,
     mime_type: str,
     collection_name: str,
-    timeout_s: int = DOWNLOAD_TIMEOUT_S,
+    source: str,
+    timeout_s: int,
+    media_group_id: int,
 ) -> dict[str, Any]:
-    """Download the Unimus original and upload it to the asset server."""
-    source = f"unimus id={media_group_id} type=orig"
-    file_bytes, content_type = download_unimus_original(
-        media_group_id,
-        filename=orig_filename or None,
-        timeout_s=timeout_s,
-    )
+    from flows.lib.musit_media_select import stored_filename
 
     media_kind = validate_media_bytes(file_bytes, source=source)
+    orig_filename = stored_filename(
+        orig_filename,
+        media_group_id=int(media_group_id),
+        media_kind=media_kind,
+    )
     resolved_mime = _resolve_upload_mime(
         orig_filename, mime_type, content_type, media_kind
     )
@@ -468,3 +580,65 @@ def migrate_unimus_original_to_asset_server(
         "mime_type": resolved_mime,
         "media_kind": media_kind,
     }
+
+
+def migrate_unimus_original_to_asset_server(
+    *,
+    media_group_id: int,
+    orig_filename: str,
+    mime_type: str,
+    collection_name: str,
+    timeout_s: int = DOWNLOAD_TIMEOUT_S,
+    expected_size: int | None = None,
+    download_by_filename: bool = True,
+) -> dict[str, Any]:
+    """Download the Unimus image original and upload it to the asset server.
+
+    ``download_by_filename=False`` uses ``id=<group>&type=orig``, which returns
+    the uploaded original even when ``OPPRINNELIG_FILNAVN`` is null.
+    """
+    source = f"unimus id={media_group_id} type=orig"
+    file_bytes, content_type = download_unimus_original(
+        media_group_id,
+        filename=orig_filename if download_by_filename else None,
+        expected_size=expected_size,
+        timeout_s=timeout_s,
+    )
+    return _upload_downloaded_original(
+        file_bytes=file_bytes,
+        content_type=content_type,
+        orig_filename=orig_filename,
+        mime_type=mime_type,
+        collection_name=collection_name,
+        source=source,
+        timeout_s=timeout_s,
+        media_group_id=int(media_group_id),
+    )
+
+
+def migrate_unimus_pdf_to_asset_server(
+    *,
+    media_group_id: int,
+    orig_filename: str,
+    collection_name: str,
+    timeout_s: int = DOWNLOAD_TIMEOUT_S,
+    expected_size: int | None = None,
+) -> dict[str, Any]:
+    """Download one Unimus PDF and upload it to the asset server."""
+    source = f"unimus pdf filename={orig_filename}"
+    file_bytes, content_type = download_unimus_pdf(
+        filename=orig_filename,
+        media_group_id=media_group_id,
+        expected_size=expected_size,
+        timeout_s=timeout_s,
+    )
+    return _upload_downloaded_original(
+        file_bytes=file_bytes,
+        content_type=content_type,
+        orig_filename=orig_filename,
+        mime_type="application/pdf",
+        collection_name=collection_name,
+        source=source,
+        timeout_s=timeout_s,
+        media_group_id=int(media_group_id),
+    )

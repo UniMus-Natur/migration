@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import json
 import logging
-import mimetypes
 import re
 import time
 from dataclasses import dataclass, field
@@ -1177,8 +1176,9 @@ def _group_rows_by_object_id(rows: list[dict]) -> dict[int, list[dict]]:
     return out
 
 
-# MUSIT ``MEDIAGRUPPE_RELASJON`` id for "Avbilder" (depicts) links on museum objects.
-_MUSIT_RELASJON_AVBILDER = 1
+# MUSIT ``MEDIAGRUPPE_RELASJON`` ids on museum objects.
+_MUSIT_RELASJON_AVBILDER = 1  # photograph depicts the specimen
+_MUSIT_RELASJON_BESKRIVER = 5  # document (PDF) describes the specimen
 
 _museum_object_tabell_id_cache: dict[str, int] = {}
 
@@ -1209,13 +1209,14 @@ def _resolve_museum_object_tabell_id(oracle_cursor: Any, oracle_schema: str) -> 
     return tabell_id
 
 
-def _fetch_avbilder_media_groups_for_objects(
+def _fetch_linked_media_groups_for_objects(
     oracle_cursor: Any,
     *,
     museum_object_tabell_id: int,
     object_ids: list[int],
+    relation_type: int,
 ) -> dict[int, list[int]]:
-    """Batch-load all ``Avbilder`` media-group ids linked via ``MEDIAGRUPPE_EKSTERNTOBJEKT``."""
+    """Batch-load media-group ids for one ``MEDIAGRUPPE_EKSTERNTOBJEKT`` relation."""
     if not object_ids:
         return {}
     out: dict[int, list[int]] = {}
@@ -1226,7 +1227,7 @@ def _fetch_avbilder_media_groups_for_objects(
             f"oid{i}": oid for i, oid in enumerate(chunk)
         }
         binds["tid"] = int(museum_object_tabell_id)
-        binds["rel"] = _MUSIT_RELASJON_AVBILDER
+        binds["rel"] = int(relation_type)
         oracle_cursor.execute(
             f"""
             SELECT meo.RAD_ID_BESKRIVELSE, meo.MEDIAGRUPPE_ENHETS_ID
@@ -1245,22 +1246,55 @@ def _fetch_avbilder_media_groups_for_objects(
     return out
 
 
+def _fetch_avbilder_media_groups_for_objects(
+    oracle_cursor: Any,
+    *,
+    museum_object_tabell_id: int,
+    object_ids: list[int],
+) -> dict[int, list[int]]:
+    """Batch-load ``Avbilder`` (photograph) media-group ids."""
+    return _fetch_linked_media_groups_for_objects(
+        oracle_cursor,
+        museum_object_tabell_id=museum_object_tabell_id,
+        object_ids=object_ids,
+        relation_type=_MUSIT_RELASJON_AVBILDER,
+    )
+
+
+def _fetch_beskriver_media_groups_for_objects(
+    oracle_cursor: Any,
+    *,
+    museum_object_tabell_id: int,
+    object_ids: list[int],
+) -> dict[int, list[int]]:
+    """Batch-load ``Beskriver`` (document / PDF) media-group ids."""
+    return _fetch_linked_media_groups_for_objects(
+        oracle_cursor,
+        museum_object_tabell_id=museum_object_tabell_id,
+        object_ids=object_ids,
+        relation_type=_MUSIT_RELASJON_BESKRIVER,
+    )
+
+
 def _media_group_ids_for_object(
     *,
     object_id: int,
     primary_group_id: Any,
     avbilder_by_object: dict[int, list[int]],
+    beskriver_by_object: dict[int, list[int]] | None = None,
 ) -> list[int]:
-    """Ordered media-group ids for one specimen (primary column first, then other Avbilder links)."""
+    """Photo groups first (primary column, then Avbilder), then Beskriver PDFs."""
     groups = list(avbilder_by_object.get(object_id, []))
-    if primary_group_id is None:
-        return groups
-    primary = int(primary_group_id)
-    if primary not in groups:
-        return [primary, *groups]
-    if groups and groups[0] == primary:
-        return groups
-    return [primary, *(g for g in groups if g != primary)]
+    if primary_group_id is not None:
+        primary = int(primary_group_id)
+        if primary not in groups:
+            groups = [primary, *groups]
+        elif groups and groups[0] != primary:
+            groups = [primary, *(g for g in groups if g != primary)]
+    for gid in (beskriver_by_object or {}).get(object_id, []):
+        if gid not in groups:
+            groups.append(gid)
+    return groups
 
 
 def _fetch_musit_media_bundle(oracle_cursor: Any, media_group_id: int) -> dict[str, Any]:
@@ -1309,7 +1343,6 @@ def _fetch_musit_media_bundle(oracle_cursor: Any, media_group_id: int) -> dict[s
           LEFT JOIN USD_FELLES.MEDIA_VERSJONSTYPE mvt
             ON mvt.ID = mf.MEDIA_VERSJONSTYPE_ID
          WHERE mf.MEDIAGRUPPE_ENHETS_ID = :gid
-           AND (mf.MEDIA_TYPE = '1' OR mf.MEDIA_TYPE IS NULL)
          ORDER BY mf.MEDIAFIL_ID
         """,
         {"gid": gid},
@@ -1384,23 +1417,6 @@ def _role_name_matches(role: str | None, *hints: str) -> bool:
     return any(h in lowered for h in hints)
 
 
-def _pick_primary_media_row(
-    rows: list[dict[str, Any]],
-    *,
-    preferred_mediafil_id: int | None = None,
-) -> dict[str, Any]:
-    """Choose the canonical ``MEDIA_FIL`` row for upload and metadata."""
-    if preferred_mediafil_id is not None:
-        for r in rows:
-            if r.get("mediafil_id") is not None and int(r["mediafil_id"]) == int(preferred_mediafil_id):
-                return r
-    for r in rows:
-        orig = (r.get("opprinnelig_filnavn") or "").strip().lower()
-        if orig.endswith((".tif", ".tiff")):
-            return r
-    return rows[0]
-
-
 def _musit_media_attachment_fields(
     *,
     bundle: dict[str, Any],
@@ -1418,8 +1434,9 @@ def _musit_media_attachment_fields(
 
     orig = (
         (upload_row.get("opprinnelig_filnavn") or "").strip()
+        or (group.get("filmnr_negativnr") or "").strip()
         or (upload_row.get("id_i_samling") or "").strip()
-        or f"mediagruppe_{media_group_id}.tif"
+        or f"mediagruppe_{media_group_id}"
     )
     title = (
         (meta_row.get("tittel") or "").strip()
@@ -1524,6 +1541,42 @@ def _musit_media_attachment_fields(
 
 
 _asset_server_warned = False
+_MEDIAFIL_ID_RE = re.compile(r"mediafil_ids?=([0-9,]+)")
+
+
+def _existing_mediafil_ids(co: Any) -> set[int]:
+    """Mediafil ids already stored on this collection object (from attachment remarks)."""
+    from specifyweb.specify.models import Collectionobjectattachment
+
+    found: set[int] = set()
+    rows = Collectionobjectattachment.objects.filter(
+        collectionobject_id=co.id,
+    ).select_related("attachment")
+    for coa in rows:
+        remarks = getattr(getattr(coa, "attachment", None), "remarks", None) or ""
+        for match in _MEDIAFIL_ID_RE.finditer(str(remarks)):
+            for part in match.group(1).split(","):
+                if part.isdigit():
+                    found.add(int(part))
+    return found
+
+
+def _next_attachment_ordinal(co: Any) -> int:
+    from django.db.models import Max
+    from specifyweb.specify.models import Collectionobjectattachment
+
+    current = Collectionobjectattachment.objects.filter(
+        collectionobject_id=co.id,
+    ).aggregate(m=Max("ordinal"))["m"]
+    return int(current or 0) + 1
+
+
+def _positive_file_size(val: Any) -> int | None:
+    try:
+        size = int(val)
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
 
 
 def _attach_media_to_collection_object(
@@ -1536,112 +1589,167 @@ def _attach_media_to_collection_object(
     ordinal: int = 1,
     dry_run: bool = False,
     stats: DatasetLoadStats | None = None,
-) -> int:
-    """Download the Unimus original and store it on the Specify asset server."""
-    global _asset_server_warned
+) -> dict[str, int]:
+    """Store every original in one media group (upload/raw/PDF, not generated JPEGs).
 
+    Images are fetched with ``id=<group>&type=orig``. PDFs use
+    ``web_hent_pdf.php?filename=<FILMNR_NEGATIVNR>``. Already-stored mediafil ids
+    are skipped so a backfill can resume.
+    """
+    global _asset_server_warned
+    outcome = {"created": 0, "skipped": 0, "failed": 0}
     if media_group_id is None:
-        return 0
+        return outcome
 
     from specifyweb.specify.models import Attachment, Collectionobjectattachment
 
+    from flows.lib.musit_media_select import (
+        is_pdf_media,
+        original_filename,
+        select_original_files,
+        stored_filename,
+    )
+
     bundle = _fetch_musit_media_bundle(oracle_cursor, int(media_group_id))
-    rows = bundle.get("files") or []
-    if not rows:
-        return 0
+    selected = select_original_files(bundle.get("files") or [])
+    if not selected:
+        return outcome
 
+    existing = _existing_mediafil_ids(co)
+    pending = []
+    for row in selected:
+        mediafil_id = row.get("mediafil_id")
+        if mediafil_id is not None and int(mediafil_id) in existing:
+            outcome["skipped"] += 1
+            continue
+        pending.append(row)
+    if not pending:
+        return outcome
     if dry_run:
-        return 1
-
-    group = bundle.get("group") or {}
-    upload_row = _pick_primary_media_row(rows)
-    fremvis = group.get("fremvisnings_mediafil_id")
-    metadata_row = (
-        _pick_primary_media_row(rows, preferred_mediafil_id=int(fremvis))
-        if fremvis is not None
-        else upload_row
-    )
-
-    table_id = int(getattr(getattr(co, "specify_model", None), "tableId", 1) or 1)
-    orig = (
-        (upload_row.get("opprinnelig_filnavn") or "").strip()
-        or (upload_row.get("id_i_samling") or "").strip()
-        or f"mediagruppe_{media_group_id}.tif"
-    )
-    guessed, _ = mimetypes.guess_type(orig)
-    fmt = (upload_row.get("format") or "").strip().lower()
-    mime = guessed or ("image/tiff" if fmt in {"tif", "tiff"} else "image/jpeg")
+        outcome["created"] = len(pending)
+        return outcome
 
     from flows.lib.asset_server_upload import (
         AssetServerNotConfigured,
         asset_server_collection_name,
         migrate_unimus_original_to_asset_server,
+        migrate_unimus_pdf_to_asset_server,
     )
 
     coll = asset_server_collection_name(fallback_collection_name=collection_name)
-    try:
-        uploaded = migrate_unimus_original_to_asset_server(
+    table_id = int(getattr(getattr(co, "specify_model", None), "tableId", 1) or 1)
+    next_ordinal = max(_next_attachment_ordinal(co), int(ordinal))
+    group = bundle.get("group") or {}
+
+    for row in pending:
+        fname = original_filename(row, group)
+        pdf = is_pdf_media(row, fname)
+        if pdf and not fname:
+            outcome["failed"] += 1
+            if stats is not None:
+                stats.attachments_failed += 1
+            _log(
+                "warning",
+                "media_group_id=%s mediafil_id=%s: PDF has no FILMNR_NEGATIVNR",
+                media_group_id,
+                row.get("mediafil_id"),
+            )
+            continue
+        expected = _positive_file_size(row.get("fil_storrelse"))
+        try:
+            if pdf:
+                uploaded = migrate_unimus_pdf_to_asset_server(
+                    media_group_id=int(media_group_id),
+                    orig_filename=fname or "",
+                    collection_name=coll,
+                    expected_size=expected,
+                )
+            else:
+                uploaded = migrate_unimus_original_to_asset_server(
+                    media_group_id=int(media_group_id),
+                    orig_filename=fname or f"mediagruppe_{int(media_group_id)}",
+                    mime_type="",
+                    collection_name=coll,
+                    expected_size=expected,
+                    download_by_filename=False,
+                )
+        except AssetServerNotConfigured as exc:
+            if not _asset_server_warned:
+                _log("warning", "Asset server not configured; skipping media upload: %s", exc)
+                _asset_server_warned = True
+            remaining = len(pending) - outcome["created"] - outcome["failed"]
+            outcome["failed"] += remaining
+            if stats is not None:
+                stats.attachments_failed += remaining
+            return outcome
+        except Exception as exc:  # noqa: BLE001
+            outcome["failed"] += 1
+            if stats is not None:
+                stats.attachments_failed += 1
+            _log(
+                "warning",
+                "media_group_id=%s mediafil_id=%s: original upload failed: %s",
+                media_group_id,
+                row.get("mediafil_id"),
+                exc,
+            )
+            continue
+
+        stored_name = stored_filename(
+            fname,
             media_group_id=int(media_group_id),
-            orig_filename=orig,
-            mime_type=mime,
-            collection_name=coll,
+            media_kind=str(uploaded.get("media_kind") or ""),
         )
-    except AssetServerNotConfigured as exc:
-        if not _asset_server_warned:
-            _log("warning", "Asset server not configured; skipping media upload: %s", exc)
-            _asset_server_warned = True
+        row_for_meta = dict(row)
+        row_for_meta["opprinnelig_filnavn"] = stored_name
+        one_file = dict(bundle)
+        one_file["files"] = [row_for_meta]
+        meta = _musit_media_attachment_fields(
+            bundle=one_file,
+            upload_row=row_for_meta,
+            metadata_row=row_for_meta,
+            media_group_id=int(media_group_id),
+            uploaded_bytes=int(uploaded["bytes"]),
+            object_withheld=object_withheld,
+        )
+        att_kwargs: dict[str, Any] = {
+            "attachmentlocation": uploaded["attachmentlocation"][:128],
+            "origfilename": (meta["origfilename"] or stored_name)[:255],
+            "title": meta["title"],
+            "mimetype": uploaded["mime_type"],
+            "tableid": table_id,
+            "ispublic": meta["ispublic"],
+            "remarks": meta["remarks"],
+        }
+        for optional in (
+            "credit",
+            "copyrightholder",
+            "copyrightdate",
+            "dateimaged",
+            "license",
+            "metadatatext",
+            "subtype",
+            "guid",
+            "filecreateddate",
+        ):
+            val = meta.get(optional)
+            if val is not None:
+                att_kwargs[optional] = val
+        att = Attachment(**att_kwargs)
+        att.save()
+        Collectionobjectattachment.objects.create(
+            attachment=att,
+            collectionobject=co,
+            collectionmemberid=int(co.collectionmemberid),
+            ordinal=next_ordinal,
+        )
+        next_ordinal += 1
+        outcome["created"] += 1
         if stats is not None:
-            stats.attachments_failed += 1
-        return 0
-    except Exception as exc:  # noqa: BLE001
-        if stats is not None:
-            stats.attachments_failed += 1
-        raise
-
-    meta = _musit_media_attachment_fields(
-        bundle=bundle,
-        upload_row=upload_row,
-        metadata_row=metadata_row,
-        media_group_id=int(media_group_id),
-        uploaded_bytes=int(uploaded["bytes"]),
-        object_withheld=object_withheld,
-    )
-
-    att_kwargs: dict[str, Any] = {
-        "attachmentlocation": uploaded["attachmentlocation"][:128],
-        "origfilename": meta["origfilename"],
-        "title": meta["title"],
-        "mimetype": uploaded["mime_type"],
-        "tableid": table_id,
-        "ispublic": meta["ispublic"],
-        "remarks": meta["remarks"],
-    }
-    for optional in (
-        "credit",
-        "copyrightholder",
-        "copyrightdate",
-        "dateimaged",
-        "license",
-        "metadatatext",
-        "subtype",
-        "guid",
-        "filecreateddate",
-    ):
-        val = meta.get(optional)
-        if val is not None:
-            att_kwargs[optional] = val
-
-    att = Attachment(**att_kwargs)
-    att.save()
-    Collectionobjectattachment.objects.create(
-        attachment=att,
-        collectionobject=co,
-        collectionmemberid=int(co.collectionmemberid),
-        ordinal=int(ordinal),
-    )
-    if stats is not None:
-        stats.attachments_created += 1
-    return 1
+            stats.attachments_created += 1
+        if row.get("mediafil_id") is not None:
+            existing.add(int(row["mediafil_id"]))
+    return outcome
 
 
 def _coerce_date(val: Any) -> date | None:
@@ -2047,6 +2155,7 @@ def _write_one_object(
     locality_cache: dict[tuple[int, int], int],
     stats: DatasetLoadStats,
     avbilder_by_object: dict[int, list[int]] | None = None,
+    beskriver_by_object: dict[int, list[int]] | None = None,
     agent_cache: dict[int, int] | None = None,
     geography_maps_cache: dict[str, Any] | None = None,
     skip_media: bool = False,
@@ -2323,6 +2432,7 @@ def _write_one_object(
                 object_id=object_id,
                 primary_group_id=obj_row.get("mediagruppe_enhets_id"),
                 avbilder_by_object=avbilder_by_object or {},
+                beskriver_by_object=beskriver_by_object,
             )
             if not skip_media:
                 stats.attachments_created += len(media_group_ids)
@@ -2676,6 +2786,7 @@ def _write_one_object(
         object_id=object_id,
         primary_group_id=obj_row.get("mediagruppe_enhets_id"),
         avbilder_by_object=avbilder_by_object or {},
+        beskriver_by_object=beskriver_by_object,
     )
     if not media_group_ids:
         return
@@ -3171,6 +3282,11 @@ def load_musit_dataset(
                 museum_object_tabell_id=museum_object_tabell_id,
                 object_ids=ids_to_process,
             )
+            beskriver_by_object = _fetch_beskriver_media_groups_for_objects(
+                oracle_cursor,
+                museum_object_tabell_id=museum_object_tabell_id,
+                object_ids=ids_to_process,
+            )
             literature_by_object = _fetch_literature_for_objects(
                 oracle_cursor,
                 config.oracle_schema,
@@ -3186,6 +3302,7 @@ def load_musit_dataset(
         else:
             grouped = {}
             avbilder_by_object = {}
+            beskriver_by_object = {}
             literature_by_object = {}
             typification_meta_by_object = {}
 
@@ -3208,6 +3325,7 @@ def load_musit_dataset(
                 locality_cache=locality_cache,
                 stats=stats,
                 avbilder_by_object=avbilder_by_object,
+                beskriver_by_object=beskriver_by_object,
                 agent_cache=agent_cache,
                 geography_maps_cache=geography_maps_cache,
                 skip_media=skip_media,
