@@ -146,7 +146,8 @@ def backfill_musit_attachments_task(
     name="Backfill MUSIT Attachments",
     description=(
         "Backfill original images and all PDFs onto specimens already migrated "
-        "into one Specify collection. Skips generated JPEGs. Default dry_run."
+        "into one Specify collection. Skips generated JPEGs. Downloads four "
+        "originals at a time. Default dry_run."
     ),
 )
 def backfill_musit_attachments_flow(

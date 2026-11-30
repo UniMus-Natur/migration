@@ -410,7 +410,7 @@ deployments:
   - name: backfill-musit-attachments-dev
     version: 1.0.0
     tags: ["specify", "specimens", "attachments", "migration", "dev"]
-    description: "Backfill original images and all PDFs onto specimens already in one Specify collection (O-V, TRH-V, BG-S, BG-G, TROM-V, KMN-V, SVG-V, TROM-V-H, NHMO-ENT). Skips generated JPEGs. Default dry_run. Set only_catalog for one specimen."
+    description: "Backfill original images and all PDFs onto specimens already in one Specify collection (O-V, TRH-V, BG-S, BG-G, TROM-V, KMN-V, SVG-V, TROM-V-H, NHMO-ENT). Skips generated JPEGs. Downloads four originals at a time. Default dry_run. Set only_catalog for one specimen."
     entrypoint: flows/backfill_musit_attachments.py:backfill_musit_attachments_flow
     parameters:
       collection_code: "O-V"

@@ -188,6 +188,32 @@ def filter_already_migrated_object_ids(
     return found
 
 
+def count_objectmap_rows(
+    *,
+    source_owner: str,
+    specify_collection_id: int,
+) -> int:
+    """Return how many collection objects are mapped for this owner and collection."""
+    sql = f"""
+    SELECT COUNT(*)
+      FROM {TABLE_NAME}
+     WHERE source_owner = %s
+       AND source_kind = %s
+       AND specify_collection_id = %s
+    """
+    with connection.cursor() as cur:
+        cur.execute(
+            sql,
+            [
+                source_owner.upper()[:64],
+                _SOURCE_KIND_CO,
+                int(specify_collection_id),
+            ],
+        )
+        row = cur.fetchone()
+    return int(row[0] if row else 0)
+
+
 def page_objectmap_rows(
     *,
     source_owner: str,

@@ -1579,6 +1579,73 @@ def _positive_file_size(val: Any) -> int | None:
     return size if size > 0 else None
 
 
+def _save_musit_original_attachment(
+    *,
+    co: Any,
+    bundle: dict[str, Any],
+    row: dict[str, Any],
+    fname: str,
+    uploaded: dict[str, Any],
+    media_group_id: int,
+    object_withheld: Any,
+    table_id: int,
+    ordinal: int,
+) -> None:
+    """Insert one Attachment row for bytes already stored on the asset server."""
+    from specifyweb.specify.models import Attachment, Collectionobjectattachment
+
+    from flows.lib.musit_media_select import stored_filename
+
+    stored_name = stored_filename(
+        fname,
+        media_group_id=int(media_group_id),
+        media_kind=str(uploaded.get("media_kind") or ""),
+    )
+    row_for_meta = dict(row)
+    row_for_meta["opprinnelig_filnavn"] = stored_name
+    one_file = dict(bundle)
+    one_file["files"] = [row_for_meta]
+    meta = _musit_media_attachment_fields(
+        bundle=one_file,
+        upload_row=row_for_meta,
+        metadata_row=row_for_meta,
+        media_group_id=int(media_group_id),
+        uploaded_bytes=int(uploaded["bytes"]),
+        object_withheld=object_withheld,
+    )
+    att_kwargs: dict[str, Any] = {
+        "attachmentlocation": uploaded["attachmentlocation"][:128],
+        "origfilename": (meta["origfilename"] or stored_name)[:255],
+        "title": meta["title"],
+        "mimetype": uploaded["mime_type"],
+        "tableid": table_id,
+        "ispublic": meta["ispublic"],
+        "remarks": meta["remarks"],
+    }
+    for optional in (
+        "credit",
+        "copyrightholder",
+        "copyrightdate",
+        "dateimaged",
+        "license",
+        "metadatatext",
+        "subtype",
+        "guid",
+        "filecreateddate",
+    ):
+        val = meta.get(optional)
+        if val is not None:
+            att_kwargs[optional] = val
+    att = Attachment(**att_kwargs)
+    att.save()
+    Collectionobjectattachment.objects.create(
+        attachment=att,
+        collectionobject=co,
+        collectionmemberid=int(co.collectionmemberid),
+        ordinal=int(ordinal),
+    )
+
+
 def _attach_media_to_collection_object(
     *,
     oracle_cursor: Any,
@@ -1601,13 +1668,10 @@ def _attach_media_to_collection_object(
     if media_group_id is None:
         return outcome
 
-    from specifyweb.specify.models import Attachment, Collectionobjectattachment
-
     from flows.lib.musit_media_select import (
         is_pdf_media,
         original_filename,
         select_original_files,
-        stored_filename,
     )
 
     bundle = _fetch_musit_media_bundle(oracle_cursor, int(media_group_id))
@@ -1695,52 +1759,15 @@ def _attach_media_to_collection_object(
             )
             continue
 
-        stored_name = stored_filename(
-            fname,
+        _save_musit_original_attachment(
+            co=co,
+            bundle=bundle,
+            row=row,
+            fname=fname or f"mediagruppe_{int(media_group_id)}",
+            uploaded=uploaded,
             media_group_id=int(media_group_id),
-            media_kind=str(uploaded.get("media_kind") or ""),
-        )
-        row_for_meta = dict(row)
-        row_for_meta["opprinnelig_filnavn"] = stored_name
-        one_file = dict(bundle)
-        one_file["files"] = [row_for_meta]
-        meta = _musit_media_attachment_fields(
-            bundle=one_file,
-            upload_row=row_for_meta,
-            metadata_row=row_for_meta,
-            media_group_id=int(media_group_id),
-            uploaded_bytes=int(uploaded["bytes"]),
             object_withheld=object_withheld,
-        )
-        att_kwargs: dict[str, Any] = {
-            "attachmentlocation": uploaded["attachmentlocation"][:128],
-            "origfilename": (meta["origfilename"] or stored_name)[:255],
-            "title": meta["title"],
-            "mimetype": uploaded["mime_type"],
-            "tableid": table_id,
-            "ispublic": meta["ispublic"],
-            "remarks": meta["remarks"],
-        }
-        for optional in (
-            "credit",
-            "copyrightholder",
-            "copyrightdate",
-            "dateimaged",
-            "license",
-            "metadatatext",
-            "subtype",
-            "guid",
-            "filecreateddate",
-        ):
-            val = meta.get(optional)
-            if val is not None:
-                att_kwargs[optional] = val
-        att = Attachment(**att_kwargs)
-        att.save()
-        Collectionobjectattachment.objects.create(
-            attachment=att,
-            collectionobject=co,
-            collectionmemberid=int(co.collectionmemberid),
+            table_id=table_id,
             ordinal=next_ordinal,
         )
         next_ordinal += 1

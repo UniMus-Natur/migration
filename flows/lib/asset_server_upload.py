@@ -134,6 +134,11 @@ def reset_asset_server_cache() -> None:
     _server_time_delta = 0
 
 
+def warm_asset_server_urls() -> None:
+    """Resolve the asset-server write URL once, before concurrent uploads."""
+    _ensure_server_urls()
+
+
 def validate_media_bytes(file_bytes: bytes, *, source: str) -> str:
     """Reject HTML/empty downloads; return a coarse media kind for logging."""
     if not file_bytes:
