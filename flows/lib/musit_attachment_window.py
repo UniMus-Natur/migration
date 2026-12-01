@@ -1,10 +1,12 @@
-"""Bound the number of MUSIT originals in flight during attachment backfill.
+"""Bound how many MUSIT originals are transferred at once during attachment backfill.
 
-Downloads are the slow step, and four of them at once filled the path from the
-worker. Each original is held in memory until its upload finishes, so a burst
-of very large TIFFs has to stay under a byte budget as well. A file bigger
-than the budget still runs alone. Oracle reads and Specify writes stay on the
-caller thread; only ``transfer`` runs in the pool.
+Downloads are the slow step. Four concurrent Unimus downloads filled the path
+from the worker, and a fifth connection did not go faster. Each original is
+spooled to a temp file and uploaded a chunk at a time, so the byte budget
+limits disk in use rather than RAM. It is one gibibyte per worker, which lets
+four of the ~700 MB Oslo scans run together. A file bigger than the budget
+still runs alone. Oracle reads and Specify writes stay on the caller thread;
+only ``transfer`` runs in the pool.
 """
 
 from __future__ import annotations
@@ -15,8 +17,8 @@ from typing import Any, Callable
 # Measured on the staging worker: 4 concurrent Unimus downloads ≈ 23 MB/s,
 # and a 5th connection no longer improved the pipe.
 DOWNLOAD_WORKERS = 4
-# Worker limit is 4 GiB. Stop admitting another file once this much is reserved.
-IN_FLIGHT_BYTE_BUDGET = 1024**3
+# One gibibyte of spool per worker. Files are on disk, so this is not a RAM cap.
+IN_FLIGHT_BYTE_BUDGET = DOWNLOAD_WORKERS * 1024**3
 # FIL_STORRELSE is missing or negative for some originals (Tromsø size -1).
 # Reserve a large slot so several of those cannot all turn out to be 600 MB.
 UNKNOWN_SIZE_RESERVATION = 256 * 1024 * 1024

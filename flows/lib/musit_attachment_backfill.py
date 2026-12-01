@@ -4,8 +4,8 @@ One original file per photo group (the uploaded TIFF, JPEG, or raw — not the
 generated web JPEGs), plus every PDF on a Beskriver link. Safe to re-run:
 a mediafil id already recorded on the collection object is skipped.
 
-Live runs download and upload four originals at a time, stopping around 1 GiB
-in flight. Oracle reads and Specify writes stay on the caller thread. A dry
+Live runs download and upload four originals at a time, up to 4 GiB of spool
+on disk. Oracle reads and Specify writes stay on the caller thread. A dry
 run does not transfer anything.
 """
 

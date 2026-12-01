@@ -34,12 +34,21 @@ class AdmitTests(unittest.TestCase):
         self.assertFalse(admit_transfer(4, 1_000, 1_000, workers=4, byte_budget=IN_FLIGHT_BYTE_BUDGET))
         self.assertTrue(admit_transfer(3, 1_000, 1_000, workers=4, byte_budget=IN_FLIGHT_BYTE_BUDGET))
 
-    def test_byte_budget_blocks_another_large_file(self) -> None:
-        self.assertFalse(
-            admit_transfer(1, 700_000_000, 400_000_000, workers=4, byte_budget=IN_FLIGHT_BYTE_BUDGET)
-        )
+    def test_four_large_scans_fit_in_the_budget(self) -> None:
+        one = 700_000_000
         self.assertTrue(
-            admit_transfer(1, 700_000_000, 30_000_000, workers=4, byte_budget=IN_FLIGHT_BYTE_BUDGET)
+            admit_transfer(3, 3 * one, one, workers=4, byte_budget=IN_FLIGHT_BYTE_BUDGET)
+        )
+
+    def test_byte_budget_blocks_past_the_cap(self) -> None:
+        self.assertFalse(
+            admit_transfer(
+                1,
+                IN_FLIGHT_BYTE_BUDGET - 1_000,
+                2_000,
+                workers=4,
+                byte_budget=IN_FLIGHT_BYTE_BUDGET,
+            )
         )
 
 
