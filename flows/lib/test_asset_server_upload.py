@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -24,13 +25,37 @@ from flows.lib.asset_server_upload import (  # noqa: E402
     AssetServerError,
     _is_retryable_download_status,
     _is_retryable_upload_status,
+    _multipart_reader,
     build_unimus_original_url,
     build_unimus_pdf_url,
     download_unimus_original,
+    migrate_unimus_original_to_asset_server,
     reset_asset_server_cache,
+    upload_original_file,
     upload_original_to_asset_server,
     validate_media_bytes,
 )
+
+
+class _StreamBody:
+    """Minimal streamed HTTP response. Does not expose ``.content``."""
+
+    def __init__(self, body: bytes, status_code: int = 200, headers: dict | None = None) -> None:
+        self._body = body
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.text = ""
+
+    def __enter__(self) -> "_StreamBody":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def iter_content(self, chunk_size: int = 1) -> object:
+        step = chunk_size if chunk_size and chunk_size > 0 else len(self._body) or 1
+        for start in range(0, len(self._body), step):
+            yield self._body[start : start + step]
 
 
 def _mock_response(*, status_code: int, text: str = "Ok.") -> MagicMock:
@@ -266,6 +291,114 @@ class AssetServerUploadTests(unittest.TestCase):
 
         self.assertEqual(mock_post.call_count, 2)
         mock_sleep.assert_called_once_with(0)
+
+    def test_multipart_reader_yields_the_file_in_chunks(self) -> None:
+        payload = b"II*\x00" + b"x" * (2 * 1024 * 1024)
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(payload)
+            path = handle.name
+        reader = _multipart_reader(
+            path=path,
+            filename="O-V-1.tif",
+            mime_type="image/tiff",
+            fields={"token": "t", "store": "s", "type": "O", "coll": "c"},
+        )
+        try:
+            import requests
+
+            prepared = requests.Request(
+                "POST",
+                "http://asset-server/fileupload",
+                data=reader,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={reader.boundary}",
+                    "Content-Length": str(len(reader)),
+                },
+            ).prepare()
+            self.assertEqual(prepared.headers["Content-Length"], str(len(reader)))
+            self.assertNotIn("chunked", prepared.headers.get("Transfer-Encoding", ""))
+            self.assertIs(prepared.body, reader)
+            first = reader.read(1024)
+            self.assertLess(len(first), len(payload))
+            self.assertIn(b'filename="O-V-1.tif"', first)
+        finally:
+            reader.close()
+            os.unlink(path)
+
+    @patch("flows.lib.asset_server_upload.requests.post")
+    def test_upload_file_streams_the_body(self, mock_post: MagicMock) -> None:
+        payload = b"II*\x00" + b"y" * 3000
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(payload)
+            path = handle.name
+        captured: dict[str, object] = {}
+
+        def consume(*_args: object, **kwargs: object) -> MagicMock:
+            reader = kwargs["data"]
+            chunks: list[bytes] = []
+            while True:
+                chunk = reader.read(1024)  # type: ignore[attr-defined]
+                if not chunk:
+                    break
+                self.assertLessEqual(len(chunk), 1024 * 1024)
+                chunks.append(chunk)
+            captured["body"] = b"".join(chunks)
+            captured["headers"] = kwargs["headers"]
+            self.assertNotIn("files", kwargs)
+            return _mock_response(status_code=200, text="Ok.")
+
+        mock_post.side_effect = consume
+        try:
+            location = upload_original_file(
+                path=path,
+                size_bytes=len(payload),
+                orig_filename="sheet.tif",
+                mime_type="image/tiff",
+                collection_name="NHM-karplanter",
+                max_attempts=1,
+            )
+        finally:
+            os.unlink(path)
+        self.assertTrue(location.endswith(".tif"))
+        body = captured["body"]
+        assert isinstance(body, bytes)
+        self.assertIn(payload, body)
+        headers = captured["headers"]
+        assert isinstance(headers, dict)
+        self.assertEqual(headers["Content-Length"], str(len(body)))
+
+    @patch("flows.lib.asset_server_upload.requests.post")
+    @patch("flows.lib.asset_server_upload.requests.get")
+    def test_migrate_spools_to_disk_and_deletes_the_file(
+        self,
+        mock_get: MagicMock,
+        mock_post: MagicMock,
+    ) -> None:
+        payload = b"II*\x00" + b"z" * 200
+        mock_get.return_value = _StreamBody(payload, headers={"Content-Type": "image/tiff"})
+        mock_post.return_value = _mock_response(status_code=200, text="Ok.")
+        created: list[str] = []
+        real_mkstemp = tempfile.mkstemp
+
+        def tracking_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+
+        with patch("flows.lib.asset_server_upload.tempfile.mkstemp", tracking_mkstemp):
+            uploaded = migrate_unimus_original_to_asset_server(
+                media_group_id=42,
+                orig_filename="O-V-1.tif",
+                mime_type="",
+                collection_name="NHM-karplanter",
+                download_by_filename=False,
+                expected_size=len(payload),
+            )
+        self.assertEqual(uploaded["bytes"], len(payload))
+        self.assertEqual(uploaded["media_kind"], "tiff")
+        self.assertTrue(created)
+        self.assertTrue(all(not os.path.exists(path) for path in created))
+        self.assertTrue(mock_get.call_args.kwargs.get("stream"))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import tempfile
 import time
 from os.path import splitext
 from typing import Any
@@ -44,6 +45,8 @@ UPLOAD_RETRY_BACKOFF_S = (5, 15, 30)
 DOWNLOAD_MAX_ATTEMPTS = 3
 DOWNLOAD_RETRY_BACKOFF_S = (5, 15, 30)
 DOWNLOAD_TIMEOUT_S = 120
+# Read and write this much at a time. The whole TIFF never sits in RAM.
+_STREAM_CHUNK = 1024 * 1024
 
 _server_urls: dict[str, str] | None = None
 _server_time_delta: int = 0
@@ -281,6 +284,217 @@ def _accept_downloaded_bytes(
     return kind
 
 
+def _discard_file(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _accept_downloaded_file(
+    path: str,
+    size: int,
+    *,
+    source: str,
+    expected_size: int | None,
+    require_pdf: bool,
+) -> str:
+    """Same checks as ``_accept_downloaded_bytes``, reading only the header."""
+    from flows.lib.musit_media_select import UNIMUS_STANDIN_JPEG_BYTES
+
+    with open(path, "rb") as handle:
+        head = handle.read(512)
+    if size <= 0 or not head:
+        raise AssetServerError(f"Empty response from {source}")
+    kind = validate_media_bytes(head, source=source)
+    expected = _positive_size(expected_size)
+    if expected is not None and size != expected:
+        raise AssetServerError(
+            f"Size mismatch from {source}: got {size} bytes, Oracle FIL_STORRELSE={expected}"
+        )
+    if kind == "jpeg" and size == UNIMUS_STANDIN_JPEG_BYTES and expected != UNIMUS_STANDIN_JPEG_BYTES:
+        raise AssetServerError(f"Unimus returned the missing-file stand-in JPEG from {source}")
+    if require_pdf and kind != "pdf":
+        raise AssetServerError(f"Expected a PDF from {source}, got {kind}")
+    return kind
+
+
+def _write_response_body(response: requests.Response) -> tuple[str, int]:
+    """Stream ``response`` to a temp file. Caller deletes the path."""
+    fd, path = tempfile.mkstemp(prefix="musit-media-")
+    size = 0
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            for chunk in response.iter_content(chunk_size=_STREAM_CHUNK):
+                if not chunk:
+                    continue
+                handle.write(chunk)
+                size += len(chunk)
+    except Exception:
+        _discard_file(path)
+        raise
+    return path, size
+
+
+class _MultipartReader:
+    """File-like multipart body. ``read`` returns at most one chunk of the file."""
+
+    def __init__(self, path: str, preamble: bytes, closing: bytes, boundary: str) -> None:
+        self.boundary = boundary
+        self._file = open(path, "rb")
+        self._parts = (preamble, closing)
+        self._part_index = 0
+        self._part_offset = 0
+        self._in_file = False
+        self.length = len(preamble) + os.path.getsize(path) + len(closing)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def close(self) -> None:
+        self._file.close()
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if self._in_file:
+            chunk = self._file.read(_STREAM_CHUNK if size is None or size < 0 else size)
+            if chunk:
+                return chunk
+            self._in_file = False
+            self._part_index = 1
+            self._part_offset = 0
+        if self._part_index >= len(self._parts):
+            return b""
+        part = self._parts[self._part_index]
+        if size is None or size < 0:
+            size = len(part) - self._part_offset
+        chunk = part[self._part_offset : self._part_offset + size]
+        self._part_offset += len(chunk)
+        if self._part_offset >= len(part):
+            if self._part_index == 0:
+                self._in_file = True
+            self._part_index += 1
+            self._part_offset = 0
+        return chunk
+
+
+def _multipart_reader(
+    *,
+    path: str,
+    filename: str,
+    mime_type: str,
+    fields: dict[str, str],
+) -> _MultipartReader:
+    boundary = uuid4().hex
+    safe_name = (
+        filename.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+    )
+    pieces: list[bytes] = []
+    for name, value in fields.items():
+        pieces.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode()
+        )
+    pieces.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            f"Content-Type: {mime_type or 'application/octet-stream'}\r\n\r\n"
+        ).encode()
+    )
+    return _MultipartReader(
+        path,
+        b"".join(pieces),
+        f"\r\n--{boundary}--\r\n".encode(),
+        boundary,
+    )
+
+
+def _download_unimus_to_file(
+    url: str,
+    *,
+    source: str,
+    failure_label: str,
+    timeout_s: int,
+    max_attempts: int,
+    retry_backoff_s: tuple[int, ...],
+    expected_size: int | None,
+    require_pdf: bool,
+) -> tuple[str, int, str | None, str]:
+    """GET ``url`` into a temp file. Returns path, size, content-type, and kind.
+
+    The caller deletes the path. Retries delete a partial file first.
+    """
+    errors: list[str] = []
+    for attempt in range(1, max_attempts + 1):
+        path: str | None = None
+        try:
+            with requests.get(url, timeout=timeout_s, stream=True) as response:
+                if response.status_code != 200:
+                    msg = (
+                        f"Unimus download failed (attempt {attempt}/{max_attempts}) "
+                        f"for {failure_label}: HTTP {response.status_code}"
+                    )
+                    errors.append(msg)
+                    if attempt < max_attempts and _is_retryable_download_status(response.status_code):
+                        delay = retry_backoff_s[min(attempt - 1, len(retry_backoff_s) - 1)]
+                        logger.warning("%s; retrying in %ss", msg, delay)
+                        time.sleep(delay)
+                        continue
+                    raise AssetServerError(
+                        f"Unimus download failed for {failure_label}: " + "; ".join(errors)
+                    )
+                content_type = response.headers.get("Content-Type")
+                path, size = _write_response_body(response)
+            if size <= 0:
+                _discard_file(path)
+                path = None
+                msg = (
+                    f"Unimus download failed (attempt {attempt}/{max_attempts}) "
+                    f"for {failure_label}: empty response"
+                )
+                errors.append(msg)
+                if attempt < max_attempts:
+                    delay = retry_backoff_s[min(attempt - 1, len(retry_backoff_s) - 1)]
+                    logger.warning("%s; retrying in %ss", msg, delay)
+                    time.sleep(delay)
+                    continue
+                raise AssetServerError(
+                    f"Unimus download failed for {failure_label}: " + "; ".join(errors)
+                )
+            kind = _accept_downloaded_file(
+                path,
+                size,
+                source=source,
+                expected_size=expected_size,
+                require_pdf=require_pdf,
+            )
+            return path, size, content_type, kind
+        except AssetServerError:
+            _discard_file(path)
+            raise
+        except requests.RequestException as exc:
+            _discard_file(path)
+            msg = (
+                f"Unimus download failed (attempt {attempt}/{max_attempts}) "
+                f"for {failure_label}: {exc}"
+            )
+            errors.append(msg)
+            if attempt < max_attempts:
+                delay = retry_backoff_s[min(attempt - 1, len(retry_backoff_s) - 1)]
+                logger.warning("%s; retrying in %ss", msg, delay)
+                time.sleep(delay)
+                continue
+            raise AssetServerError(
+                f"Unimus download failed for {failure_label}: " + "; ".join(errors)
+            ) from exc
+    raise AssetServerError(f"Unimus download failed for {failure_label}: " + "; ".join(errors))
+
+
 def _download_unimus_url(
     url: str,
     *,
@@ -441,11 +655,12 @@ def _upload_failure_message(
     orig_filename: str,
     file_bytes: bytes,
     response_text: str,
+    size_bytes: int | None = None,
     attempt: int,
     max_attempts: int,
     exc: Exception | None = None,
 ) -> str:
-    size_mb = len(file_bytes) / (1024 * 1024)
+    size_mb = (size_bytes if size_bytes is not None else len(file_bytes)) / (1024 * 1024)
     prefix = f"Asset server upload failed (attempt {attempt}/{max_attempts})"
     if status_code is not None:
         return (
@@ -550,6 +765,102 @@ def upload_original_to_asset_server(
     )
 
 
+def upload_original_file(
+    *,
+    path: str,
+    size_bytes: int,
+    orig_filename: str,
+    mime_type: str,
+    collection_name: str,
+    timeout_s: int = 600,
+    max_attempts: int = UPLOAD_MAX_ATTEMPTS,
+    retry_backoff_s: tuple[int, ...] = UPLOAD_RETRY_BACKOFF_S,
+) -> str:
+    """Upload a file from disk. The body is read in chunks, not loaded whole."""
+    server_urls = _ensure_server_urls()
+    write_url = server_urls["write"]
+    resolved_mime = mime_type or "application/octet-stream"
+    errors: list[str] = []
+
+    for attempt in range(1, max_attempts + 1):
+        attachment_location = make_attachment_filename(orig_filename)
+        token = _generate_token(_get_timestamp(), attachment_location)
+        reader = _multipart_reader(
+            path=path,
+            filename=orig_filename,
+            mime_type=resolved_mime,
+            fields={
+                "token": token,
+                "store": attachment_location,
+                "type": "O",
+                "coll": collection_name,
+            },
+        )
+        try:
+            response = requests.post(
+                write_url,
+                data=reader,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={reader.boundary}",
+                    "Content-Length": str(len(reader)),
+                },
+                timeout=timeout_s,
+            )
+        except requests.RequestException as exc:
+            msg = _upload_failure_message(
+                status_code=None,
+                orig_filename=orig_filename,
+                file_bytes=b"",
+                size_bytes=size_bytes,
+                response_text="",
+                attempt=attempt,
+                max_attempts=max_attempts,
+                exc=exc,
+            )
+            errors.append(msg)
+            if attempt < max_attempts:
+                delay = retry_backoff_s[min(attempt - 1, len(retry_backoff_s) - 1)]
+                logger.warning("%s; retrying in %ss", msg, delay)
+                time.sleep(delay)
+                continue
+            raise AssetServerError(
+                f"Asset server upload failed after {max_attempts} attempts for "
+                f"{orig_filename}: " + "; ".join(errors)
+            ) from exc
+        finally:
+            reader.close()
+
+        _update_time_delta(response)
+        if response.status_code == 200:
+            return attachment_location
+
+        msg = _upload_failure_message(
+            status_code=response.status_code,
+            orig_filename=orig_filename,
+            file_bytes=b"",
+            size_bytes=size_bytes,
+            response_text=response.text,
+            attempt=attempt,
+            max_attempts=max_attempts,
+        )
+        errors.append(msg)
+        if attempt < max_attempts and _is_retryable_upload_status(response.status_code):
+            delay = retry_backoff_s[min(attempt - 1, len(retry_backoff_s) - 1)]
+            logger.warning("%s; retrying in %ss", msg, delay)
+            time.sleep(delay)
+            continue
+
+        raise AssetServerError(
+            f"Asset server upload failed after {attempt} attempt(s) for "
+            f"{orig_filename}: " + "; ".join(errors)
+        )
+
+    raise AssetServerError(
+        f"Asset server upload failed after {max_attempts} attempts for "
+        f"{orig_filename}: " + "; ".join(errors)
+    )
+
+
 def _upload_downloaded_original(
     *,
     file_bytes: bytes,
@@ -587,6 +898,48 @@ def _upload_downloaded_original(
     }
 
 
+def _publish_downloaded_file(
+    path: str,
+    size: int,
+    content_type: str | None,
+    media_kind: str,
+    *,
+    orig_filename: str,
+    mime_type: str,
+    collection_name: str,
+    timeout_s: int,
+    media_group_id: int,
+) -> dict[str, Any]:
+    """Upload a spooled download and always delete the temp file."""
+    from flows.lib.musit_media_select import stored_filename
+
+    try:
+        stored_name = stored_filename(
+            orig_filename,
+            media_group_id=int(media_group_id),
+            media_kind=media_kind,
+        )
+        resolved_mime = _resolve_upload_mime(
+            stored_name, mime_type, content_type, media_kind
+        )
+        attachment_location = upload_original_file(
+            path=path,
+            size_bytes=size,
+            orig_filename=stored_name,
+            mime_type=resolved_mime,
+            collection_name=collection_name,
+            timeout_s=timeout_s,
+        )
+        return {
+            "attachmentlocation": attachment_location,
+            "bytes": size,
+            "mime_type": resolved_mime,
+            "media_kind": media_kind,
+        }
+    finally:
+        _discard_file(path)
+
+
 def migrate_unimus_original_to_asset_server(
     *,
     media_group_id: int,
@@ -599,23 +952,35 @@ def migrate_unimus_original_to_asset_server(
 ) -> dict[str, Any]:
     """Download the Unimus image original and upload it to the asset server.
 
-    ``download_by_filename=False`` uses ``id=<group>&type=orig``, which returns
-    the uploaded original even when ``OPPRINNELIG_FILNAVN`` is null.
+    The body is spooled to a temp file and uploaded from there, so a large
+    TIFF is not held in memory. ``download_by_filename=False`` uses
+    ``id=<group>&type=orig``, which returns the uploaded original even when
+    ``OPPRINNELIG_FILNAVN`` is null.
     """
-    source = f"unimus id={media_group_id} type=orig"
-    file_bytes, content_type = download_unimus_original(
-        media_group_id,
-        filename=orig_filename if download_by_filename else None,
-        expected_size=expected_size,
+    filename = orig_filename if download_by_filename else None
+    url = build_unimus_original_url(media_group_id=media_group_id, filename=filename)
+    via = "private-api" if unimus_image_api_base() else "public"
+    source = f"unimus id={media_group_id} type=orig via={via}"
+    if filename:
+        source = f"{source} filename={filename}"
+    path, size, content_type, kind = _download_unimus_to_file(
+        url,
+        source=source,
+        failure_label=f"media_group_id={media_group_id}",
         timeout_s=timeout_s,
+        max_attempts=DOWNLOAD_MAX_ATTEMPTS,
+        retry_backoff_s=DOWNLOAD_RETRY_BACKOFF_S,
+        expected_size=expected_size,
+        require_pdf=False,
     )
-    return _upload_downloaded_original(
-        file_bytes=file_bytes,
-        content_type=content_type,
+    return _publish_downloaded_file(
+        path,
+        size,
+        content_type,
+        kind,
         orig_filename=orig_filename,
         mime_type=mime_type,
         collection_name=collection_name,
-        source=source,
         timeout_s=timeout_s,
         media_group_id=int(media_group_id),
     )
@@ -629,21 +994,31 @@ def migrate_unimus_pdf_to_asset_server(
     timeout_s: int = DOWNLOAD_TIMEOUT_S,
     expected_size: int | None = None,
 ) -> dict[str, Any]:
-    """Download one Unimus PDF and upload it to the asset server."""
-    source = f"unimus pdf filename={orig_filename}"
-    file_bytes, content_type = download_unimus_pdf(
-        filename=orig_filename,
-        media_group_id=media_group_id,
-        expected_size=expected_size,
+    """Download one Unimus PDF and upload it to the asset server.
+
+    The body is spooled to a temp file and removed after the upload.
+    """
+    url = build_unimus_pdf_url(filename=orig_filename)
+    via = "private-api" if unimus_image_api_base() else "public"
+    label = f"pdf filename={orig_filename} media_group_id={int(media_group_id)}"
+    path, size, content_type, kind = _download_unimus_to_file(
+        url,
+        source=f"unimus {label} via={via}",
+        failure_label=label,
         timeout_s=timeout_s,
+        max_attempts=DOWNLOAD_MAX_ATTEMPTS,
+        retry_backoff_s=DOWNLOAD_RETRY_BACKOFF_S,
+        expected_size=expected_size,
+        require_pdf=True,
     )
-    return _upload_downloaded_original(
-        file_bytes=file_bytes,
-        content_type=content_type,
+    return _publish_downloaded_file(
+        path,
+        size,
+        content_type,
+        kind,
         orig_filename=orig_filename,
         mime_type="application/pdf",
         collection_name=collection_name,
-        source=source,
         timeout_s=timeout_s,
         media_group_id=int(media_group_id),
     )
