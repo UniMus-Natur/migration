@@ -1646,6 +1646,49 @@ def _save_musit_original_attachment(
     )
 
 
+def _note_serial_inaccessible(
+    *,
+    co: Any,
+    source_owner: str,
+    source_object_id: int | None,
+    media_group_id: int,
+    mediafil_id: Any,
+    filename: str | None,
+    fil_storrelse: int | None,
+    media_kind: str,
+    reason: str,
+    ordinal: int | None = None,
+) -> None:
+    catalog = getattr(co, "catalognumber", None)
+    if getattr(co, "id", None) is not None:
+        from flows.lib.musit_attachment_gap import remember_inaccessible_file
+
+        remember_inaccessible_file(
+            co=co,
+            source_owner=source_owner,
+            source_object_id=source_object_id,
+            media_group_id=media_group_id,
+            mediafil_id=mediafil_id,
+            filename=filename,
+            fil_storrelse=fil_storrelse,
+            media_kind=media_kind,
+            reason=reason,
+            ordinal=ordinal,
+        )
+    _log(
+        "warning",
+        "inaccessible file specify_co_id=%s catalog=%s object_id=%s "
+        "media_group_id=%s mediafil_id=%s file=%s: %s",
+        getattr(co, "id", None),
+        catalog,
+        source_object_id,
+        media_group_id,
+        mediafil_id,
+        filename,
+        reason,
+    )
+
+
 def _attach_media_to_collection_object(
     *,
     oracle_cursor: Any,
@@ -1656,6 +1699,8 @@ def _attach_media_to_collection_object(
     ordinal: int = 1,
     dry_run: bool = False,
     stats: DatasetLoadStats | None = None,
+    source_owner: str = "",
+    source_object_id: int | None = None,
 ) -> dict[str, int]:
     """Store every original in one media group (upload/raw/PDF, not generated JPEGs).
 
@@ -1712,12 +1757,19 @@ def _attach_media_to_collection_object(
             outcome["failed"] += 1
             if stats is not None:
                 stats.attachments_failed += 1
-            _log(
-                "warning",
-                "media_group_id=%s mediafil_id=%s: PDF has no FILMNR_NEGATIVNR",
-                media_group_id,
-                row.get("mediafil_id"),
+            _note_serial_inaccessible(
+                co=co,
+                source_owner=source_owner,
+                source_object_id=source_object_id,
+                media_group_id=int(media_group_id),
+                mediafil_id=row.get("mediafil_id"),
+                filename=None,
+                fil_storrelse=_positive_file_size(row.get("fil_storrelse")),
+                media_kind="pdf",
+                reason="PDF has no FILMNR_NEGATIVNR",
+                ordinal=next_ordinal,
             )
+            next_ordinal += 1
             continue
         expected = _positive_file_size(row.get("fil_storrelse"))
         try:
@@ -1750,13 +1802,19 @@ def _attach_media_to_collection_object(
             outcome["failed"] += 1
             if stats is not None:
                 stats.attachments_failed += 1
-            _log(
-                "warning",
-                "media_group_id=%s mediafil_id=%s: original upload failed: %s",
-                media_group_id,
-                row.get("mediafil_id"),
-                exc,
+            _note_serial_inaccessible(
+                co=co,
+                source_owner=source_owner,
+                source_object_id=source_object_id,
+                media_group_id=int(media_group_id),
+                mediafil_id=row.get("mediafil_id"),
+                filename=fname or f"mediagruppe_{int(media_group_id)}",
+                fil_storrelse=expected,
+                media_kind="pdf" if pdf else "image",
+                reason=str(exc),
+                ordinal=next_ordinal,
             )
+            next_ordinal += 1
             continue
 
         _save_musit_original_attachment(
@@ -1776,6 +1834,13 @@ def _attach_media_to_collection_object(
             stats.attachments_created += 1
         if row.get("mediafil_id") is not None:
             existing.add(int(row["mediafil_id"]))
+        from flows.lib.musit_attachment_gap import forget_inaccessible_file
+
+        forget_inaccessible_file(
+            co=co,
+            media_group_id=int(media_group_id),
+            mediafil_id=row.get("mediafil_id"),
+        )
     return outcome
 
 
@@ -2836,6 +2901,8 @@ def _write_one_object(
                 ordinal=ordinal,
                 dry_run=False,
                 stats=stats,
+                source_owner=owner.upper(),
+                source_object_id=int(object_id),
             )
             _log(
                 "info",

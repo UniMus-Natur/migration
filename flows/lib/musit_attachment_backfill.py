@@ -6,9 +6,11 @@ a mediafil id already recorded on the collection object is skipped.
 
 Live runs download and upload four originals at a time, up to 4 GiB of spool
 on the shared image PVC. Leftover spool files are removed when a run starts,
-and each file is removed again after it reaches the asset server. Oracle reads
-and Specify writes stay on the caller thread. A dry run does not transfer
-anything.
+and each file is removed again after it reaches the asset server. A file that
+cannot be fetched is still linked to its collection object as an attachment
+with no stored file, and the ids and reason are attachment attributes. Oracle
+reads and Specify writes stay on the caller thread. A dry run does not
+transfer anything.
 """
 
 from __future__ import annotations
@@ -205,6 +207,8 @@ def backfill_musit_attachments(
                                 ordinal=ordinal,
                                 dry_run=dry_run,
                                 stats=None,
+                                source_owner=owner,
+                                source_object_id=object_id,
                             )
                             stats.attachments_created += outcome["created"]
                             stats.attachments_skipped += outcome["skipped"]
@@ -217,6 +221,7 @@ def backfill_musit_attachments(
                         groups=groups,
                         withheld=withheld,
                         collection_code=config.specify_collection_code,
+                        source_owner=owner,
                     )
                 finally:
                     progress.maybe(stats, catalog=catalog)
@@ -238,6 +243,7 @@ class _ObjectTrack:
     catalog: Any
     groups: int
     collection_code: str
+    source_owner: str
     pending: int
     seq_next: int = 0
     next_ordinal: int | None = None
@@ -285,12 +291,14 @@ class _TransferSession:
         groups: list[int],
         withheld: Any,
         collection_code: str,
+        source_owner: str,
     ) -> None:
         track = _ObjectTrack(
             object_id=object_id,
             catalog=getattr(co, "catalognumber", None),
             groups=len(groups),
             collection_code=collection_code,
+            source_owner=source_owner,
             pending=0,
         )
         jobs = _jobs_for_object(
@@ -331,13 +339,7 @@ class _TransferSession:
                     _log("warning", "Asset server not configured; skipping media upload: %s", error)
                     self._warned = True
             else:
-                _log(
-                    "warning",
-                    "media_group_id=%s mediafil_id=%s: original upload failed: %s",
-                    job.media_group_id,
-                    job.row.get("mediafil_id"),
-                    error,
-                )
+                _note_inaccessible(job, str(error))
             return
         track = job.track
         if track.next_ordinal is None:
@@ -357,6 +359,7 @@ class _TransferSession:
         )
         track.next_ordinal += 1
         self._stats.attachments_created += 1
+        _forget_inaccessible(job)
 
 
 def _transfer_upload(job: _UploadJob) -> dict[str, Any]:
@@ -396,7 +399,6 @@ def _jobs_for_object(
     from flows.lib.musit_dataset_loader import (
         _existing_mediafil_ids,
         _fetch_musit_media_bundle,
-        _log,
         _positive_file_size,
     )
     from flows.lib.musit_media_select import is_pdf_media, original_filename, select_original_files
@@ -416,11 +418,15 @@ def _jobs_for_object(
             pdf = is_pdf_media(row, fname)
             if pdf and not fname:
                 stats.attachments_failed += 1
-                _log(
-                    "warning",
-                    "media_group_id=%s mediafil_id=%s: PDF has no FILMNR_NEGATIVNR",
-                    media_group_id,
-                    mediafil_id,
+                _note_inaccessible_parts(
+                    co=co,
+                    track=track,
+                    media_group_id=int(media_group_id),
+                    mediafil_id=mediafil_id,
+                    filename=None,
+                    fil_storrelse=_positive_file_size(row.get("fil_storrelse")),
+                    media_kind="pdf",
+                    reason="PDF has no FILMNR_NEGATIVNR",
                 )
                 continue
             if mediafil_id is not None:
@@ -473,6 +479,68 @@ def _primary_media_groups(
         for object_id, group_id in oracle_cursor.fetchall():
             out[int(object_id)] = None if group_id is None else int(group_id)
     return out
+
+
+def _note_inaccessible(job: _UploadJob, reason: str) -> None:
+    _note_inaccessible_parts(
+        co=job.co,
+        track=job.track,
+        media_group_id=job.media_group_id,
+        mediafil_id=job.row.get("mediafil_id"),
+        filename=job.fname,
+        fil_storrelse=job.expected,
+        media_kind="pdf" if job.is_pdf else "image",
+        reason=reason,
+    )
+
+
+def _note_inaccessible_parts(
+    *,
+    co: Any,
+    track: _ObjectTrack,
+    media_group_id: int,
+    mediafil_id: Any,
+    filename: str | None,
+    fil_storrelse: int | None,
+    media_kind: str,
+    reason: str,
+) -> None:
+    from flows.lib.musit_attachment_gap import remember_inaccessible_file
+    from flows.lib.musit_dataset_loader import _log
+
+    remember_inaccessible_file(
+        co=co,
+        source_owner=track.source_owner,
+        source_object_id=track.object_id,
+        media_group_id=media_group_id,
+        mediafil_id=mediafil_id,
+        filename=filename,
+        fil_storrelse=fil_storrelse,
+        media_kind=media_kind,
+        reason=reason,
+    )
+    _log(
+        "warning",
+        "inaccessible file specify_co_id=%s catalog=%s object_id=%s "
+        "media_group_id=%s mediafil_id=%s file=%s: %s",
+        co.id,
+        track.catalog,
+        track.object_id,
+        media_group_id,
+        mediafil_id,
+        filename,
+        reason,
+    )
+
+
+def _forget_inaccessible(job: _UploadJob) -> None:
+    from flows.lib.musit_attachment_gap import forget_inaccessible_file
+
+    forget_inaccessible_file(
+        co=job.co,
+        media_group_id=job.media_group_id,
+        mediafil_id=job.row.get("mediafil_id"),
+    )
 
 
 def _remember_error(stats: AttachmentBackfillStats, message: str) -> None:
