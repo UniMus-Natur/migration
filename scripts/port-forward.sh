@@ -8,8 +8,11 @@
 #   source scripts/port-forward.sh prefect db   # combine shortcuts
 #   pf_stop                                     # tear down when done
 #
-# Safe to source again: skips any localhost port that already has a listener
-# (avoids duplicate kubectl port-forwards and keeps pf_stop tracking intact).
+# Safe to source again: a localhost port that still carries traffic is left alone.
+# A kubectl process that only holds the socket and resets connections is replaced.
+# pf_stop kills the kubectl process it started. Killing only the wrapper shell
+# leaves kubectl reparented, still bound to the port, and the next source used
+# to skip that dead listener.
 #
 # Targets:
 #   mariadb    MariaDB         localhost:3306
@@ -80,6 +83,111 @@ _pf_tcp_port_listening() {
     return $?
 }
 
+# PIDs listening on a TCP port, one per line.
+_pf_listener_pids() {
+    local port="${1:?}"
+    if ! command -v lsof &>/dev/null; then
+        return 0
+    fi
+    lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true
+}
+
+# Return 0 when every listener on the port is kubectl.
+_pf_listeners_are_kubectl() {
+    local port="${1:?}" pid comm found=false
+    for pid in $(_pf_listener_pids "$port"); do
+        found=true
+        comm=$(ps -p "$pid" -o comm= 2>/dev/null | awk '{print $1}')
+        [[ "$comm" == "kubectl" ]] || return 1
+    done
+    $found
+}
+
+# Return 0 when a connection to the local port gets a response (or stays open).
+# A dead kubectl port-forward accepts the TCP connection and then resets it.
+_pf_port_accepts() {
+    local port="${1:?}"
+    python3 - "$port" << 'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+try:
+    sock = socket.create_connection(("127.0.0.1", port), 2)
+except OSError:
+    sys.exit(1)
+sock.settimeout(2)
+try:
+    if port in (4200, 8000):
+        sock.sendall(
+            b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+    data = sock.recv(64)
+except TimeoutError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+finally:
+    sock.close()
+sys.exit(0 if data else 1)
+PY
+}
+
+# Kill whatever is listening and wait until the port is free.
+_pf_kill_port_listeners() {
+    local port="${1:?}" pid i
+    for pid in $(_pf_listener_pids "$port"); do
+        kill "$pid" 2>/dev/null || true
+    done
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        _pf_tcp_port_listening "$port" || return 0
+        sleep 0.2
+    done
+    for pid in $(_pf_listener_pids "$port"); do
+        kill -9 "$pid" 2>/dev/null || true
+    done
+    sleep 0.2
+    ! _pf_tcp_port_listening "$port"
+}
+
+# Decide whether this shell should start a forward for the given ports.
+# Prints a line when it replaces a dead kubectl listener.
+# Return 0: ports are free, start a forward.
+# Return 1: an existing listener still works, or a non-kubectl program holds a port.
+_pf_claim_ports() {
+    local label="${1:?}"
+    shift
+    local port need_start=false blocked=false
+    for port in "$@"; do
+        if ! _pf_tcp_port_listening "$port"; then
+            need_start=true
+            continue
+        fi
+        if _pf_port_accepts "$port"; then
+            continue
+        fi
+        if ! _pf_listeners_are_kubectl "$port"; then
+            echo "  ✗ $label: localhost:$port is in use by another program"
+            blocked=true
+            continue
+        fi
+        echo "  $label: replacing dead kubectl forward on localhost:$port"
+        if ! _pf_kill_port_listeners "$port"; then
+            echo "  ✗ $label: could not free localhost:$port"
+            blocked=true
+            continue
+        fi
+        need_start=true
+    done
+    if $blocked; then
+        return 1
+    fi
+    if $need_start; then
+        return 0
+    fi
+    return 1
+}
+
 # Run kubectl with a hard process timeout. Needed because nird-toolkit-auth-helper
 # can block forever on OIDC UserInfo / Feide browser login (:49999) — kubectl's own
 # --request-timeout only applies after credentials are obtained.
@@ -148,7 +256,12 @@ _pf_start_forward() {
     args=("$@")
 
     log="$(mktemp -t "pf-${ports[0]}.XXXXXX")"
-    _pf_kubectl port-forward "${args[@]}" >"$log" 2>&1 &
+    # exec so the recorded pid is kubectl. Backgrounding the _pf_kubectl function
+    # records a wrapper shell; killing that shell reparents kubectl, which keeps
+    # the listen socket after the tunnel is dead.
+    (
+        exec command kubectl --context=nird port-forward "${args[@]}"
+    ) >"$log" 2>&1 &
     pid=$!
     _PF_PIDS+=("$pid")
     _PF_LOGS+=("$log")
@@ -187,8 +300,11 @@ _pf_start_forward() {
 }
 
 _pf_forward_mariadb() {
-    if _pf_tcp_port_listening 3306; then
-        echo "  MariaDB        svc/specify7-mariadb        → localhost:3306 (already in use – skip)"
+    if ! _pf_claim_ports "MariaDB" 3306; then
+        if _pf_tcp_port_listening 3306 && _pf_port_accepts 3306; then
+            echo "  MariaDB        svc/specify7-mariadb        → localhost:3306 (already forwarding – skip)"
+            _pf_skipped_healthy=true
+        fi
         return
     fi
     echo "  MariaDB        svc/specify7-mariadb        → localhost:3306"
@@ -196,8 +312,11 @@ _pf_forward_mariadb() {
 }
 
 _pf_forward_prefect() {
-    if _pf_tcp_port_listening 4200; then
-        echo "  Prefect        svc/specify7-prefect-server  → localhost:4200 (already in use – skip)"
+    if ! _pf_claim_ports "Prefect" 4200; then
+        if _pf_tcp_port_listening 4200 && _pf_port_accepts 4200; then
+            echo "  Prefect        svc/specify7-prefect-server  → localhost:4200 (already forwarding – skip)"
+            _pf_skipped_healthy=true
+        fi
         return
     fi
     echo "  Prefect        svc/specify7-prefect-server  → localhost:4200"
@@ -205,8 +324,11 @@ _pf_forward_prefect() {
 }
 
 _pf_forward_backend() {
-    if _pf_tcp_port_listening 8000; then
-        echo "  Specify7 API   svc/specify7-backend         → localhost:8000 (already in use – skip)"
+    if ! _pf_claim_ports "Specify7 API" 8000; then
+        if _pf_tcp_port_listening 8000 && _pf_port_accepts 8000; then
+            echo "  Specify7 API   svc/specify7-backend         → localhost:8000 (already forwarding – skip)"
+            _pf_skipped_healthy=true
+        fi
         return
     fi
     echo "  Specify7 API   svc/specify7-backend         → localhost:8000"
@@ -238,8 +360,11 @@ _pf_forward_oracle() {
         return
     fi
 
-    if _pf_tcp_port_listening 1553 || _pf_tcp_port_listening 1554; then
-        echo "  Oracle PROD+TEST  localhost:1553 / :1554 (already in use – skip)"
+    if ! _pf_claim_ports "Oracle" 1553 1554; then
+        if _pf_port_accepts 1553 && _pf_port_accepts 1554; then
+            echo "  Oracle PROD+TEST  localhost:1553 / :1554 (already forwarding – skip)"
+            _pf_skipped_healthy=true
+        fi
         return
     fi
 
@@ -316,8 +441,11 @@ specify_api() {
 
 pf_stop() {
     echo "Shutting down port-forwards..."
+    local pid
     for pid in "${_PF_PIDS[@]}"; do
-        kill "$pid" 2>/dev/null
+        # The recorded pid is kubectl (see _pf_start_forward). Kill it directly;
+        # a process-group signal is only safe when that pid is the group leader.
+        kill "$pid" 2>/dev/null || true
     done
     _PF_PIDS=()
     for log in "${_PF_LOGS[@]}"; do
@@ -333,6 +461,7 @@ pf_stop() {
 _pf_targets=("$@")
 [[ ${#_pf_targets[@]} -eq 0 ]] && _pf_targets=("all")
 
+_pf_skipped_healthy=false
 echo "Starting port-forwards..."
 if ! _pf_warm_auth; then
     echo ""
@@ -368,8 +497,10 @@ for pid in "${_PF_PIDS[@]}"; do
 done
 if $_pf_any; then
     echo "Forwards running in background. Run 'pf_stop' to tear down."
+elif $_pf_skipped_healthy; then
+    echo "Existing port-forwards answered on localhost. This shell did not start new ones."
 else
-    echo "No port-forwards are running (all failed or skipped)."
+    echo "No port-forwards are running."
 fi
 echo "Oracle SQL helper:      oracle_sql [--env prod|test] [--csv] \"<SQL>\""
 echo "  PROD needs Oracle Instant Client (thick mode) on this machine — see scripts/oracle_sql.py"
