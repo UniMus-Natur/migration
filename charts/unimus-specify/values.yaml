@@ -58,6 +58,14 @@ prefect:
     sshKeySecret: ""
     sshKeySecretKey: "id_ed25519"
     sshKeyMountPath: "/var/secrets/test-db-ssh"
+    # In-transit originals. Same RWX claim the asset server uses for images
+    # (Specify/attachments when object storage is off). Own folder, so startup
+    # cleanup cannot touch stored attachments. Empty claim keeps the system temp dir.
+    mediaSpool:
+      enabled: false
+      existingClaim: ""
+      subPath: MediaSpool
+      mountPath: /var/unimus/media-spool
 
 migrationHarness:
   enabled: false

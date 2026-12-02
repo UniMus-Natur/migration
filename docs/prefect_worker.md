@@ -30,6 +30,7 @@ In `charts/unimus-specify/staging.values.yaml`:
 - `prefect.devWorker.workPool: "dev-process"`
 - `prefect.devWorker.image.*` points to your migration image tag.
 - `prefect.devWorker.resources.limits.memory`: long specimen migrations (Django + Oracle + media uploads) need more than **1Gi**. Staging uses **4Gi** (namespace quota is **32G** with ~25Gi already allocated; **8Gi** cannot schedule). Limit/request ratio must be ≤ **2:1**.
+- `prefect.devWorker.mediaSpool`: in-transit originals on the shared RWX claim (`subPath: MediaSpool`, mounted at `/var/unimus/media-spool`). The backfill deletes leftover `musit-media-*` files there when a run starts, and deletes each file after the asset server accepts it. Without the claim, downloads land on the container filesystem.
 - `secrets.existingSecret` (and `specify7.secrets.existingSecret`) point to the env secret with Oracle and Prefect vars.
 
 Helm release is **`specify7`** in namespace **`unimus-ns12130k`** (context **`nird`**). See [Kubernetes Deployment](kubernetes_deployment.md).

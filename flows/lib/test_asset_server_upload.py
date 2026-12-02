@@ -28,6 +28,8 @@ from flows.lib.asset_server_upload import (  # noqa: E402
     _multipart_reader,
     build_unimus_original_url,
     build_unimus_pdf_url,
+    _write_response_body,
+    clear_media_spool,
     download_unimus_original,
     migrate_unimus_original_to_asset_server,
     reset_asset_server_cache,
@@ -399,6 +401,53 @@ class AssetServerUploadTests(unittest.TestCase):
         self.assertTrue(created)
         self.assertTrue(all(not os.path.exists(path) for path in created))
         self.assertTrue(mock_get.call_args.kwargs.get("stream"))
+
+
+class MediaSpoolTests(unittest.TestCase):
+    def test_clear_removes_only_in_transit_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            keep = os.path.join(directory, "stored.tif")
+            leftover = os.path.join(directory, "musit-media-abc")
+            nested = os.path.join(directory, "musit-media-dir")
+            with open(keep, "wb"), open(leftover, "wb"):
+                pass
+            os.mkdir(nested)
+            with patch.dict(os.environ, {"MUSIT_MEDIA_SPOOL_DIR": directory}):
+                removed = clear_media_spool()
+            self.assertEqual(removed, 1)
+            self.assertTrue(os.path.exists(keep))
+            self.assertFalse(os.path.exists(leftover))
+            self.assertTrue(os.path.isdir(nested))
+
+    def test_clear_is_a_noop_when_the_spool_is_unset(self) -> None:
+        env = os.environ.copy()
+        env.pop("MUSIT_MEDIA_SPOOL_DIR", None)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(clear_media_spool(), 0)
+
+    def test_download_is_written_into_the_spool_dir(self) -> None:
+        class _Body:
+            def iter_content(self, chunk_size: int):
+                yield b"abc"
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"MUSIT_MEDIA_SPOOL_DIR": directory}):
+                path, size = _write_response_body(_Body())
+            try:
+                self.assertEqual(size, 3)
+                self.assertEqual(os.path.dirname(path), directory)
+                self.assertTrue(os.path.basename(path).startswith("musit-media-"))
+            finally:
+                os.unlink(path)
+
+    def test_missing_mount_is_not_created_on_the_container_filesystem(self) -> None:
+        missing = os.path.join(tempfile.gettempdir(), "musit-media-spool-missing")
+        self.assertFalse(os.path.exists(missing))
+        with patch.dict(os.environ, {"MUSIT_MEDIA_SPOOL_DIR": missing}):
+            with self.assertRaises(AssetServerError):
+                _write_response_body(MagicMock())
+            self.assertEqual(clear_media_spool(), 0)
+        self.assertFalse(os.path.exists(missing))
 
 
 if __name__ == "__main__":

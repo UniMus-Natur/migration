@@ -5,8 +5,10 @@ generated web JPEGs), plus every PDF on a Beskriver link. Safe to re-run:
 a mediafil id already recorded on the collection object is skipped.
 
 Live runs download and upload four originals at a time, up to 4 GiB of spool
-on disk. Oracle reads and Specify writes stay on the caller thread. A dry
-run does not transfer anything.
+on the shared image PVC. Leftover spool files are removed when a run starts,
+and each file is removed again after it reaches the asset server. Oracle reads
+and Specify writes stay on the caller thread. A dry run does not transfer
+anything.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ def backfill_musit_attachments(
 
     from specifyweb.specify.models import Collectionobject
 
+    from flows.lib.asset_server_upload import clear_media_spool
     from flows.lib.migration_oracle_objectmap import (
         count_objectmap_rows,
         ensure_objectmap_table,
@@ -63,6 +66,9 @@ def backfill_musit_attachments(
 
     stats = AttachmentBackfillStats()
     t0 = time.monotonic()
+    removed = clear_media_spool()
+    if removed:
+        _log("info", "removed %s leftover in-transit file(s) from the media spool", removed)
     ensure_objectmap_table(dry_run=False)
     ctx = _resolve_specify_context(config)
     collection = ctx.collection

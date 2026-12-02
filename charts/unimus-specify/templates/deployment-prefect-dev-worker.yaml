@@ -1,4 +1,6 @@
 {{- if and .Values.prefect.enabled .Values.prefect.devWorker.enabled -}}
+{{- $spool := .Values.prefect.devWorker.mediaSpool | default dict -}}
+{{- $spoolOn := and $spool.enabled $spool.existingClaim -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -51,25 +53,45 @@ spec:
             - name: TEST_DB_SSH_PRIVATE_KEY_PATH
               value: "{{ .Values.prefect.devWorker.sshKeyMountPath }}/{{ .Values.prefect.devWorker.sshKeySecretKey }}"
             {{- end }}
+            {{- if $spoolOn }}
+            - name: MUSIT_MEDIA_SPOOL_DIR
+              value: {{ $spool.mountPath | default "/var/unimus/media-spool" | quote }}
+            {{- end }}
           {{- $secret := include "unimus-specify.existingSecret" . }}
           {{- if $secret }}
           envFrom:
             - secretRef:
                 name: {{ $secret }}
           {{- end }}
-          {{- if .Values.prefect.devWorker.sshKeySecret }}
+          {{- if or .Values.prefect.devWorker.sshKeySecret $spoolOn }}
           volumeMounts:
+            {{- if .Values.prefect.devWorker.sshKeySecret }}
             - name: test-db-ssh-key
               mountPath: {{ .Values.prefect.devWorker.sshKeyMountPath | quote }}
               readOnly: true
+            {{- end }}
+            {{- if $spoolOn }}
+            - name: media-spool
+              mountPath: {{ $spool.mountPath | default "/var/unimus/media-spool" | quote }}
+              {{- if $spool.subPath }}
+              subPath: {{ $spool.subPath | quote }}
+              {{- end }}
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.prefect.devWorker.resources | nindent 12 }}
-      {{- if .Values.prefect.devWorker.sshKeySecret }}
+      {{- if or .Values.prefect.devWorker.sshKeySecret $spoolOn }}
       volumes:
+        {{- if .Values.prefect.devWorker.sshKeySecret }}
         - name: test-db-ssh-key
           secret:
             secretName: {{ .Values.prefect.devWorker.sshKeySecret | quote }}
             defaultMode: 0400
+        {{- end }}
+        {{- if $spoolOn }}
+        - name: media-spool
+          persistentVolumeClaim:
+            claimName: {{ $spool.existingClaim | quote }}
+        {{- end }}
       {{- end }}
 {{- end }}

@@ -47,6 +47,10 @@ DOWNLOAD_RETRY_BACKOFF_S = (5, 15, 30)
 DOWNLOAD_TIMEOUT_S = 120
 # Read and write this much at a time. The whole TIFF never sits in RAM.
 _STREAM_CHUNK = 1024 * 1024
+# In-transit files. Set by the worker chart to a folder on the shared image PVC.
+# Unset means the system temp dir (local tests). Startup cleanup only runs when set.
+SPOOL_DIR_ENV = "MUSIT_MEDIA_SPOOL_DIR"
+SPOOL_PREFIX = "musit-media-"
 
 _server_urls: dict[str, str] | None = None
 _server_time_delta: int = 0
@@ -293,6 +297,56 @@ def _discard_file(path: str | None) -> None:
         pass
 
 
+def media_spool_dir() -> str | None:
+    """Directory for in-transit originals, or None when it was not configured."""
+    path = os.environ.get(SPOOL_DIR_ENV, "").strip()
+    return path or None
+
+
+def _spool_directory() -> str:
+    """Where ``mkstemp`` should write. Refuses to create the PVC path itself."""
+    path = media_spool_dir()
+    if path is None:
+        return tempfile.gettempdir()
+    if not os.path.isdir(path):
+        raise AssetServerError(
+            f"{SPOOL_DIR_ENV}={path} is not a directory. "
+            "Mount the media PVC there before downloading."
+        )
+    return path
+
+
+def clear_media_spool() -> int:
+    """Delete leftover in-transit files. No-op when the spool directory is unset.
+
+    Only names starting with ``musit-media-`` are removed, and only inside the
+    configured directory. A missing mount is left alone so this cannot create
+    the path on the container filesystem.
+    """
+    directory = media_spool_dir()
+    if not directory:
+        return 0
+    if not os.path.isdir(directory):
+        logger.warning("%s=%s is not a directory; nothing to clean", SPOOL_DIR_ENV, directory)
+        return 0
+    removed = 0
+    for name in os.listdir(directory):
+        if not name.startswith(SPOOL_PREFIX):
+            continue
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            logger.warning("could not remove leftover spool file %s", path, exc_info=True)
+            continue
+        removed += 1
+    if removed:
+        logger.info("removed %s leftover in-transit file(s) from %s", removed, directory)
+    return removed
+
+
 def _accept_downloaded_file(
     path: str,
     size: int,
@@ -322,8 +376,8 @@ def _accept_downloaded_file(
 
 
 def _write_response_body(response: requests.Response) -> tuple[str, int]:
-    """Stream ``response`` to a temp file. Caller deletes the path."""
-    fd, path = tempfile.mkstemp(prefix="musit-media-")
+    """Stream ``response`` to the media spool. Caller deletes the path."""
+    fd, path = tempfile.mkstemp(prefix=SPOOL_PREFIX, dir=_spool_directory())
     size = 0
     try:
         with os.fdopen(fd, "wb") as handle:

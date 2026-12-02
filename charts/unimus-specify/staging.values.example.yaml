@@ -64,6 +64,12 @@ prefect:
         memory: 2Gi
       limits:
         memory: 4Gi
+    # Same shared RWX claim as Specify attachments. Own folder for files in transit.
+    mediaSpool:
+      enabled: true
+      existingClaim: b68dde39-d143-4514-bdc2-8320ebdc744c
+      subPath: MediaSpool
+      mountPath: /var/unimus/media-spool
 
 migrationHarness:
   enabled: false

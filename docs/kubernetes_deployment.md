@@ -62,6 +62,7 @@ Specify settings are under `specify7.*` (see [specify7-helm values](https://gith
 | `prefect.enabled` | Deploy Prefect server / worker | `true` |
 | `prefect.server.persistence` | Shared RWX PVC + `subPath: Prefect` for Prefect SQLite (`PREFECT_HOME`) | off unless `existingClaim` is set |
 | `prefect.devWorker.image` | Migration image for the process worker | `ghcr.io/unimus-natur/migration` |
+| `prefect.devWorker.mediaSpool` | Shared RWX PVC folder for originals in transit (`subPath: MediaSpool`) | off unless `existingClaim` is set |
 | `migrationHarness.enabled` | Compare UI | `false` |
 | `secrets.existingSecret` | Env secret for Prefect / harness (also set `specify7.secrets.existingSecret`) | `""` |
 
