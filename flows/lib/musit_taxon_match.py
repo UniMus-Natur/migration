@@ -5,6 +5,28 @@ from __future__ import annotations
 import re
 from typing import Any
 
+# Subgenus and authorship often sit in parentheses. They are not part of the
+# name we compare against Specify ``fullname``.
+_PARENTHETICAL_RE = re.compile(r"\([^)]*\)")
+
+
+def scientific_name_serials(adb_latin_name_id: Any, adb_taxon_id: Any) -> list[str]:
+    """Ids to try against ``Taxon.taxonomicserialnumber``.
+
+    ``adb_latin_name_id`` is the NorTaxa scientific name id
+    (``LATIN_NAMES.ADB_LATIN_NAME_ID``). ``adb_taxon_id`` is the concept id
+    (``TAXON.ADB_TAXON_ID``, stored on ``Taxon.text2``). Those two sequences
+    overlap, so a concept id is not a serial: *Platycheirus manicatus* has
+    concept id 20719, and 20719 is the scientific name id of *Neolimnomyia*.
+    """
+    del adb_taxon_id  # concept id — not a scientific name serial
+    if adb_latin_name_id is None:
+        return []
+    try:
+        return [str(int(adb_latin_name_id))]
+    except (TypeError, ValueError):
+        return []
+
 
 def norm_taxon_label(s: Any) -> str:
     if s is None:
@@ -33,8 +55,12 @@ def taxon_label_candidates(taxon: Any) -> list[str]:
 
 
 def taxon_matches_valid_classterm(taxon: Any, valid_classterm: str | None) -> bool:
-    """Guardrail: ID matches must not contradict the determination text."""
-    probe = norm_taxon_label(valid_classterm)
+    """Guardrail: an id match must not contradict the determination text.
+
+    Parenthetical subgenus and authorship are removed before comparing, so
+    ``Bombus (Thoracobombus) humilis`` still matches fullname ``Bombus humilis``.
+    """
+    probe = norm_taxon_label(_without_parentheticals(valid_classterm))
     if not probe:
         return True
 
@@ -49,6 +75,12 @@ def taxon_matches_valid_classterm(taxon: Any, valid_classterm: str | None) -> bo
         if len(probe_tokens) >= 2 and (probe.startswith(cand) or cand.startswith(probe)):
             return True
     return False
+
+
+def _without_parentheticals(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return _PARENTHETICAL_RE.sub(" ", str(value))
 
 
 def binomial_prefix_from_valid_classterm(valid_classterm: str | None) -> str | None:

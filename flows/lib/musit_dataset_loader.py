@@ -91,6 +91,7 @@ from flows.lib.musit_typification import (
 )
 from flows.lib.musit_taxon_match import (
     binomial_prefix_from_valid_classterm as _binomial_prefix_from_valid_classterm,
+    scientific_name_serials as _scientific_name_serials,
     taxon_matches_valid_classterm as _taxon_matches_valid_classterm,
 )
 
@@ -259,7 +260,7 @@ _SPECIMEN_SQL = """
       ln.parent_latin_name_id,
       ln.nhm_taxon_id,
       {adb_latin_name_expr},
-      -- NorTaxa id: prefer CLASSIFICATION_TAXON → TAXON; valid_latin_name path can disagree.
+      -- Concept id (TAXON.ADB_TAXON_ID). The scientific name id is ADB_LATIN_NAME_ID.
       {adb_taxon_expr},
       ln.tax_cath_id,
       ln.is_valid          AS taxon_is_valid,
@@ -370,17 +371,15 @@ def _resolve_taxon(
     latin_name: str | None,
     taxontreedef_id: int,
 ) -> Any:
-    """Look up an existing Specify ``Taxon`` row by NorTaxa scientific name id."""
+    """Look up an existing Specify ``Taxon`` by NorTaxa scientific name id.
+
+    The serial is ``LATIN_NAMES.ADB_LATIN_NAME_ID``. ``TAXON.ADB_TAXON_ID`` is
+    the concept id and is not queried here.
+    """
     from specifyweb.specify.models import Taxon
 
     taxon_fields = ("id", "name", "author", "source", "fullname", "taxonomicserialnumber")
-    for raw_id in (adb_taxon_id, adb_latin_name_id):
-        if raw_id is None:
-            continue
-        try:
-            serial = str(int(raw_id))
-        except (TypeError, ValueError):
-            continue
+    for serial in _scientific_name_serials(adb_latin_name_id, adb_taxon_id):
         t = (
             Taxon.objects.filter(
                 taxonomicserialnumber=serial,
@@ -662,21 +661,31 @@ def _resolve_or_create_taxon(
         latin_name=latin_name,
         taxontreedef_id=taxontreedef_id,
     )
+    rejected_id_match: dict[str, Any] | None = None
     if existing is not None:
-        # ``taxonomicserialnumber`` (= Oracle ``ADB_TAXON_ID``) is authoritative.
-        if not _taxon_matches_valid_classterm(existing, valid_classterm):
-            created_nodes.append(
-                {
-                    "mismatch_reason": "id_match_conflicts_with_valid_classterm",
-                    "resolved_taxon_id": int(existing.id),
-                    "resolved_taxon_name": getattr(existing, "name", None),
-                    "resolved_taxon_fullname": getattr(existing, "fullname", None),
-                    "valid_classterm": valid_classterm,
-                    "object_id": object_id,
-                    "catalog": catalog_number,
-                }
-            )
-        return existing, created_nodes
+        # Scientific name id is authoritative when it agrees with the determination
+        # text. A contradictory hit (concept-id collision, or a stale id) falls
+        # through to the name match instead of being kept.
+        if _taxon_matches_valid_classterm(existing, valid_classterm):
+            return existing, created_nodes
+        _log(
+            "debug",
+            "object_id=%s catalog=%s rejected scientific-name id match taxon_id=%s fullname=%r valid_classterm=%r",
+            object_id,
+            catalog_number,
+            existing.id,
+            getattr(existing, "fullname", None),
+            valid_classterm,
+        )
+        rejected_id_match = {
+            "mismatch_reason": "id_match_conflicts_with_valid_classterm",
+            "resolved_taxon_id": int(existing.id),
+            "resolved_taxon_name": getattr(existing, "name", None),
+            "resolved_taxon_fullname": getattr(existing, "fullname", None),
+            "valid_classterm": valid_classterm,
+            "object_id": object_id,
+            "catalog": catalog_number,
+        }
 
     fallback, candidate_scores = _find_taxon_by_valid_classterm(
         taxontreedef_id=taxontreedef_id,
@@ -686,18 +695,19 @@ def _resolve_or_create_taxon(
         return fallback, created_nodes
 
     # carry candidate debug info for unresolved logging
-    created_nodes.append(
-        {
-            "fallback_probe": " ".join((valid_classterm or "").strip().split()),
-            "fallback_candidates": candidate_scores[:10],
-            "object_id": object_id,
-            "catalog": catalog_number,
-            "latin_name_id": latin_name_id,
-            "adb_taxon_id": adb_taxon_id,
-            "adb_latin_name_id": adb_latin_name_id,
-            "nhm_taxon_id": nhm_taxon_id,
-        }
-    )
+    unresolved = {
+        "fallback_probe": " ".join((valid_classterm or "").strip().split()),
+        "fallback_candidates": candidate_scores[:10],
+        "object_id": object_id,
+        "catalog": catalog_number,
+        "latin_name_id": latin_name_id,
+        "adb_taxon_id": adb_taxon_id,
+        "adb_latin_name_id": adb_latin_name_id,
+        "nhm_taxon_id": nhm_taxon_id,
+    }
+    if rejected_id_match is not None:
+        unresolved["rejected_id_match"] = rejected_id_match
+    created_nodes.append(unresolved)
     return None, created_nodes
 
 
@@ -3031,8 +3041,9 @@ def _specimen_sql_parts(config: MusitDatasetConfig) -> dict[str, str]:
         "extra_select": extra,
         "extra_join": "",
         # Entomology has no LATINNAME_ADB, CLASSIFICATION_TAXON, or EVENT_ROLE_ACTOR.
-        # NorTaxa id comes from LATIN_NAMES / TAXON.valid_latin_name_id. Collectors
-        # are read later from EVENT_ROLE_PERSON_NAME.
+        # Scientific name id is LATIN_NAMES.ADB_LATIN_NAME_ID. TAXON.ADB_TAXON_ID
+        # on the valid-latin-name join is the concept id. Collectors are read
+        # later from EVENT_ROLE_PERSON_NAME.
         "adb_latin_name_expr": "ln.adb_latin_name_id AS adb_latin_name_id",
         "adb_taxon_expr": "txv.adb_taxon_id AS adb_taxon_id",
         "actor_id_expr": "NULL AS actor_id",

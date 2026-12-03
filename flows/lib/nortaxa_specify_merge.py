@@ -3,7 +3,7 @@
 **Provenance (NorTaxa-managed rows)**
 
 - ``source`` = ``"NorTaxa"``
-- ``taxonomicserialnumber`` = NorTaxa ``scientificNameId`` (DwC ``taxonID`` / Oracle ``ADB_TAXON_ID``)
+- ``taxonomicserialnumber`` = NorTaxa ``scientificNameId`` (DwC ``taxonID`` / Oracle ``ADB_LATIN_NAME_ID``)
 - ``text2`` = NorTaxa ``taxonId`` (taxon concept id for changelog correlation)
 - ``text1`` = last sync stamp (UTC ISO date from the flow run)
 - ``yesno1`` = ``True`` if the taxon appears in the **current** export slice; ``False`` if orphaned
