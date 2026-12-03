@@ -439,6 +439,22 @@ deployments:
       name: dev-process
       work_queue_name: default
 
+  - name: vascular-fix-1-dev
+    version: 1.0.0
+    tags: ["specify", "specimens", "botany", "migration", "dev"]
+    description: "Fix 1: separate Collectors note, Adm note, and determination notes on specimens already in one vascular collection, and keep the redundant copy in the JSON archive. Does not rebuild specimens. Default dry_run. One of O-V, TRH-V, BG-S, BG-G, TROM-V, KMN-V, SVG-V, TROM-V-H."
+    entrypoint: flows/vascular_fix_1.py:vascular_fix_1_flow
+    parameters:
+      collection_code: "O-V"
+      oracle_env: "PROD"
+      dry_run: true
+      limit: null
+      only_catalog: null
+      only_object_id: null
+    work_pool:
+      name: dev-process
+      work_queue_name: default
+
   - name: purge-oslo-vascular-dataset-dev
     version: 1.0.0
     tags: ["specify", "specimens", "botany", "purge", "maintenance", "dev"]
