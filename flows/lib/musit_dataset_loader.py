@@ -29,9 +29,12 @@ Design constraints
   Agent from ``migrate_users``), with ``REG_DATE`` → ``catalogedDate``.
 * MUSIT ``OBJECT_ATTRIBUTES.UUID`` → ``CollectionObject.reservedText`` (labelled
   UUID in forms). Not ``uniqueIdentifier`` — many O-V objects share the same UUID.
-* Notes split: object notes → ``CollectionObject.remarks`` (Adm note); collecting-event
-  notes → ``CollectingEvent.remarks`` (Collectors note); Reg/Corr/Approved audit →
-  ``CollectionObject.text8`` only (never mixed into Adm note).
+* Notes stay in their own fields: object notes → ``CollectionObject.remarks`` (Adm
+  note); collecting-event notes → ``CollectingEvent.remarks`` (Collectors note);
+  classification-event notes → ``Determination.remarks``. A redundant copy of those
+  notes, the full Adm tab, and any determiner name that did not become a Determiner
+  row is on ``CollectionObject.text3``. ``text8`` holds only admin facts that have
+  no field (correction user/date, approver, MUSIT last editor).
 * Each specimen is wrapped in ``transaction.atomic`` so partial failures roll back
   cleanly without leaving orphan records.
 * Idempotent / resumable: before each object is migrated, the loader checks
@@ -60,7 +63,15 @@ from flows.lib.musit_field_number_map import (
     legnr_by_actor,
 )
 from flows.lib.musit_catalog_lookup import resolve_musit_object_ids
-from flows.lib.musit_determination_remarks import determination_remarks as _determination_remarks
+from flows.lib.musit_determination_remarks import (
+    determination_agent_archive as _determination_agent_archive,
+    determination_remarks as _determination_remarks,
+)
+from flows.lib.musit_record_archive import (
+    admin_archive as _admin_archive,
+    admin_summary as _admin_summary,
+    note_archive as _note_archive,
+)
 from flows.lib.musit_determiner_actors import (
     EventPersonRole,
     classification_determiner_roles_for_det_key as _classification_determiner_roles_for_det_key,
@@ -2312,8 +2323,7 @@ def _write_one_object(
     unmapped: dict[str, Any] = {}
     for key in (
         "long_name", "parent_object_id", "mediagruppe_enhets_id",
-        "is_reg", "is_approved", "is_corrected", "object_state",
-        "reg_user", "korr_user", "approve_user", "dataset", "project_name",
+        "object_state", "dataset", "project_name",
         "same_sheet_as", "dublettes", "analysis_request",
     ):
         v = obj_row.get(key)
@@ -2407,6 +2417,12 @@ def _write_one_object(
             "mapping_version": config.dataset_label,
         },
     }
+    admin_copy = _admin_archive(obj_row)
+    if admin_copy:
+        json_body["admin"] = admin_copy
+    note_copy = _note_archive(rows, obj_row, collecting_row)
+    if note_copy:
+        json_body["notes"] = note_copy
     if config.parent_object_id is not None:
         legacy = _oracle_text(obj_row.get("legacy_data"))
         if legacy:
@@ -2572,31 +2588,14 @@ def _write_one_object(
 
         # 4. CollectionObject
         # Adm note (MUSIT NOTE linked to the object) → CO.remarks only.
-        # Registration audit stays in readonly text8 (below), not mixed into Adm note.
         object_notes = obj_row.get("object_notes")
         adm_note = _trunc(object_notes, 4000) if object_notes else None
 
         musit_uuid = _trunc(obj_row.get("uuid"), 128)
 
-        # Administrative / audit block (MUSIT "Adm" tab) → readonly text8.
-        admin_bits: list[str] = []
-        reg_user = obj_row.get("reg_user")
-        reg_date_txt = _short_date(obj_row.get("reg_date"))
-        if reg_user or reg_date_txt:
-            admin_bits.append(f"Reg: {' '.join(p for p in (reg_user, reg_date_txt) if p)}")
-        korr_user = obj_row.get("korr_user")
-        korr_date_txt = _short_date(obj_row.get("korr_date"))
-        if korr_user or korr_date_txt:
-            admin_bits.append(f"Corr: {' '.join(p for p in (korr_user, korr_date_txt) if p)}")
-        approve_user = obj_row.get("approve_user")
-        approved_date_txt = _short_date(obj_row.get("approved_date"))
-        if approve_user or approved_date_txt:
-            admin_bits.append(f"Approved: {' '.join(p for p in (approve_user, approved_date_txt) if p)}")
-        modified_by = obj_row.get("last_modified_by")
-        modified_date_txt = _short_date(obj_row.get("last_modified"))
-        if modified_by or modified_date_txt:
-            admin_bits.append(f"Modified: {' '.join(p for p in (modified_by, modified_date_txt) if p)}")
-        admin_text = _trunc("; ".join(admin_bits), 4000) if admin_bits else None
+        # Admin facts that have no field. Reg / Approved date stay on their fields;
+        # the full Adm tab is the redundant ``admin`` object in text3.
+        admin_text = _trunc(_admin_summary(obj_row), 4000)
 
         co = Collectionobject(
             catalognumber=_trunc(obj_row.get("identifier_string"), 32),
@@ -2615,7 +2614,7 @@ def _write_one_object(
             text5=_trunc(obj_row.get("voucher"), 255),       # Voucher
             text6=_trunc(obj_row.get("same_sheet_as"), 255), # Same sheet as
             text7=_trunc(obj_row.get("analysis_request"), 255), # Analysis request
-            text8=admin_text,                                # Administrative (MUSIT) audit
+            text8=admin_text,                                # Corr / approver / MUSIT editor only
             integer1=musit_object_number,
             altcatalognumber=_trunc(obj_row.get("artsobs_nr"), 32),
             countamt=obj_row.get("number_of_sheets"),
@@ -2655,6 +2654,7 @@ def _write_one_object(
         # same-taxon events across different dates). Join fan-out within an event
         # is still deduped via determination_dedupe_key.
         seen_det_keys: set[tuple] = set()
+        determination_agents: list[dict[str, Any]] = []
         taxontreedef_id = int(discipline.taxontreedef_id)
         latin_name_lineage_cache: dict[int, dict[str, Any]] = {}
         rank_item_cache: dict[int, dict[str, Any]] = {}
@@ -2848,19 +2848,27 @@ def _write_one_object(
                         name_by_actor.get(int(aid), f"ACTOR_ID={aid}")
                         for aid in unresolved_det_actor_ids
                     ]
-                det_remarks = _determination_remarks(
+                det_note = _trunc(_determination_remarks(dr), 4000)
+                if det_note:
+                    # Bypass ORM pre_save: only_one_determination_iscurrent bulk-updates
+                    # iscurrent=False on *all* CO determinations when iscurrent=True.
+                    Determination.objects.filter(pk=det.pk).update(remarks=det_note)
+                    det.remarks = det_note
+                agent_archive = _determination_agent_archive(
                     dr,
                     has_resolved_determiner=determiners_created > 0,
                     unresolved_determiner_names=unresolved_det_names,
                 )
-                if det_remarks:
-                    # Bypass ORM pre_save: only_one_determination_iscurrent bulk-updates
-                    # iscurrent=False on *all* CO determinations when iscurrent=True.
-                    Determination.objects.filter(pk=det.pk).update(remarks=det_remarks)
-                    det.remarks = det_remarks
+                if agent_archive:
+                    determination_agents.append(agent_archive)
                 if is_current:
                     has_current = True
                 stats.determination_created += 1
+
+        if determination_agents:
+            json_body["determination_agents"] = determination_agents
+            co.text3 = json.dumps(json_body, ensure_ascii=False, default=str)
+            Collectionobject.objects.filter(pk=co.pk).update(text3=co.text3)
 
         _attach_type_publications(
             collection_object=co,

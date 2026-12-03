@@ -573,7 +573,7 @@ Suggested archival key: `MUSIT_BOTANIKK_FELLES:OBJECT_ID:<id>`.
 | `OBJECT_ATTRIBUTES.OBJECT_STATE` | `CollectionObject.text*` / custom status field | Keep | Keep raw value; can drive QA review. |
 | `OBJECT_ATTRIBUTES.REG_DATE` | `CollectionObject.timestampcreated` override or custom date field | Keep | Preserve as source registration timestamp. |
 | `OBJECT_ATTRIBUTES.APPROVED_DATE` | custom migrated date field | Keep | Useful for publication timeline / QA. |
-| `OBJECT_ATTRIBUTES.LAST_MODIFIED` / users (`REG_USER`, `KORR_USER`, `APPROVE_USER`) | `REG_USER` → `CollectionObject.cataloger` (SpecifyUser-linked Agent); others stay in `text8` audit | Keep | Cataloger requires prior `migrate_users`. |
+| `OBJECT_ATTRIBUTES.LAST_MODIFIED` / users (`REG_USER`, `KORR_USER`, `APPROVE_USER`) | `REG_USER` → `CollectionObject.cataloger`; `REG_DATE` → `catalogedDate`; `APPROVED_DATE` → `date1`. `text8` keeps only correction user/date, approver, and MUSIT last editor. Full Adm tab is also the redundant `admin` object in `text3` | Keep | Cataloger requires prior `migrate_users`. |
 | `OBJECT_ATTRIBUTES.DATASET` | `CollectionObject.projectnumber` or remarks/custom field | Keep | Sparse in botany but important in zoology. |
 | `OBJECT_ATTRIBUTES.PROJECT_NAME` | `CollectionObject.projectnumber` / remarks/custom field | Keep | High-value grouping context. |
 | `OBJECT_ATTRIBUTES.DUBLETTES`, `SAME_SHEET_AS`, `EX_HERB`, `VOUCHER`, `ARTSOBS_NR`, `ANALYSIS_REQUEST` | `CollectionObject.remarks`/custom fields | Keep | High historical/curatorial value; do not discard. |
@@ -670,8 +670,8 @@ Suggested archival key: `MUSIT_BOTANIKK_FELLES:OBJECT_ID:<id>`.
 |---|---|---|---|
 | `NOTE.NOTE_TEXT` via `MUSEUM_OBJECT_NOTE` | `CollectionObject.remarks` (Adm note) | Keep | Object-linked notes only; not mixed with Reg/Corr audit. |
 | `NOTE.NOTE_TEXT` via `EVENT_NOTE` on collecting event | `CollectingEvent.remarks` (Collectors note) | Keep | Collecting-event notes only. |
-| `NOTE.NOTE_TEXT` via `EVENT_NOTE` on classification event | `Determination.remarks` | Keep | Determination notes (see `musit_determination_remarks`). |
-| `OBJECT_ATTRIBUTES` Reg/Corr/Approved users+dates | `CollectionObject.text8` (Administrative) | Keep | Audit trail only; never written into Adm note. |
+| `NOTE.NOTE_TEXT` via `EVENT_NOTE` on classification event | `Determination.remarks` | Keep | Note only. Unresolved determiner names go to `text3` → `determination_agents`, not into the note. |
+| `OBJECT_ATTRIBUTES` Reg/Corr/Approved users+dates | fields where they exist; remainder on `text8`; full copy in `text3` → `admin` | Keep | Do not repeat Cataloger, Reg date, or Approved date in the Administrative line. |
 | `REFERENCE_DOCUMENT.DOCUMENT_*` | `ReferenceWork` / attachment | Keep | Includes blob/text/reference pointers. |
 | `DOCUMENT_OBJECT`, `EVENT_DOCUMENT` link tables | attach docs to object/event | Keep | Needed to reconstruct context attachments. |
 | `USD_FELLES.MEDIAGRUPPE_ENHET.*` | attachment grouping metadata | Keep | Key bridge from object to binary files. |
