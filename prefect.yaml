@@ -455,6 +455,19 @@ deployments:
       name: dev-process
       work_queue_name: default
 
+  - name: vascular-fix-2-dev
+    version: 1.0.0
+    tags: ["specify", "specimens", "botany", "migration", "dev"]
+    description: "Fix 2: clear text8 on one vascular collection when text3.admin already has that same Administrative line. Leaves any other line in place. Default dry_run. One of O-V, TRH-V, BG-S, BG-G, TROM-V, KMN-V, SVG-V, TROM-V-H."
+    entrypoint: flows/vascular_fix_2.py:vascular_fix_2_flow
+    parameters:
+      collection_code: "O-V"
+      dry_run: true
+      limit: null
+    work_pool:
+      name: dev-process
+      work_queue_name: default
+
   - name: purge-oslo-vascular-dataset-dev
     version: 1.0.0
     tags: ["specify", "specimens", "botany", "purge", "maintenance", "dev"]

@@ -33,8 +33,8 @@ Design constraints
   note); collecting-event notes → ``CollectingEvent.remarks`` (Collectors note);
   classification-event notes → ``Determination.remarks``. A redundant copy of those
   notes, the full Adm tab, and any determiner name that did not become a Determiner
-  row is on ``CollectionObject.text3``. ``text8`` holds only admin facts that have
-  no field (correction user/date, approver, MUSIT last editor).
+  row is on ``CollectionObject.text3``. ``text8`` is left empty; correction user,
+  approver, and MUSIT last editor live in that JSON ``admin`` object.
 * Each specimen is wrapped in ``transaction.atomic`` so partial failures roll back
   cleanly without leaving orphan records.
 * Idempotent / resumable: before each object is migrated, the loader checks
@@ -69,7 +69,6 @@ from flows.lib.musit_determination_remarks import (
 )
 from flows.lib.musit_record_archive import (
     admin_archive as _admin_archive,
-    admin_summary as _admin_summary,
     note_archive as _note_archive,
 )
 from flows.lib.musit_determiner_actors import (
@@ -2593,10 +2592,8 @@ def _write_one_object(
 
         musit_uuid = _trunc(obj_row.get("uuid"), 128)
 
-        # Admin facts that have no field. Reg / Approved date stay on their fields;
-        # the full Adm tab is the redundant ``admin`` object in text3.
-        admin_text = _trunc(_admin_summary(obj_row), 4000)
-
+        # Adm tab with no field of its own (correction, approver, MUSIT editor)
+        # is only the redundant ``admin`` object in text3. text8 stays empty.
         co = Collectionobject(
             catalognumber=_trunc(obj_row.get("identifier_string"), 32),
             guid=f"urn:oracle:{owner.lower()}:object:{object_id}"[:128],
@@ -2614,7 +2611,7 @@ def _write_one_object(
             text5=_trunc(obj_row.get("voucher"), 255),       # Voucher
             text6=_trunc(obj_row.get("same_sheet_as"), 255), # Same sheet as
             text7=_trunc(obj_row.get("analysis_request"), 255), # Analysis request
-            text8=admin_text,                                # Corr / approver / MUSIT editor only
+            text8=None,
             integer1=musit_object_number,
             altcatalognumber=_trunc(obj_row.get("artsobs_nr"), 32),
             countamt=obj_row.get("number_of_sheets"),
